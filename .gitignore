@@ -1,26 +1,13 @@
-# Dependencies
-node_modules/
-.pnp
-.pnp.js
+# Rust Build Outputs
+/target/
 
-# Build Outputs
+# Legacy / Desktop Packaging
 dist/
 dist-desktop/
-dist-ssr/
-src-tauri/target/
-
-# Local Test Artifacts & Screenshots
-test-screenshots/
-test-*.cjs
-verify-changes.cjs
 
 # Logs
 logs/
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
 
 # Environment & Local Secrets
 .env
@@ -34,8 +21,4 @@ pnpm-debug.log*
 .idea/
 .DS_Store
 Thumbs.db
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
 *.sw?

@@ -1,0 +1,619 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+    pub pressure: f32,
+    #[serde(default)]
+    pub time_ms: u64,
+}
+
+impl Point {
+    pub fn new(x: f32, y: f32, pressure: f32, time_ms: u64) -> Self {
+        Self {
+            x,
+            y,
+            pressure: pressure.clamp(0.05, 1.0),
+            time_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum PenType {
+    Ballpoint,
+    Fountain,
+    Calligraphy,
+    Brush,
+    Highlighter,
+    Eraser,
+    Lasso,
+    Shape,
+    Text,
+    Code,
+    Pan,
+}
+
+impl PenType {
+    pub fn label(self) -> &'static str {
+        match self {
+            PenType::Ballpoint => "Ballpoint",
+            PenType::Fountain => "Fountain",
+            PenType::Calligraphy => "Calligraphy",
+            PenType::Brush => "Brush",
+            PenType::Highlighter => "Highlighter",
+            PenType::Eraser => "Eraser",
+            PenType::Lasso => "Lasso",
+            PenType::Shape => "Shape",
+            PenType::Text => "Text",
+            PenType::Code => "Code",
+            PenType::Pan => "Pan",
+        }
+    }
+
+    pub fn is_ink_tool(self) -> bool {
+        matches!(
+            self,
+            PenType::Ballpoint
+                | PenType::Fountain
+                | PenType::Calligraphy
+                | PenType::Brush
+                | PenType::Highlighter
+        )
+    }
+
+    pub fn default_size(self) -> f32 {
+        match self {
+            PenType::Ballpoint => 3.0,
+            PenType::Fountain => 4.2,
+            PenType::Calligraphy => 6.0,
+            PenType::Brush => 8.0,
+            PenType::Highlighter => 18.0,
+            PenType::Eraser => 16.0,
+            _ => 3.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum ShapeKind {
+    Line,
+    Arrow,
+    Rectangle,
+    Circle,
+    Triangle,
+}
+
+impl ShapeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ShapeKind::Line => "Line",
+            ShapeKind::Arrow => "Arrow",
+            ShapeKind::Rectangle => "Rectangle",
+            ShapeKind::Circle => "Circle",
+            ShapeKind::Triangle => "Triangle",
+        }
+    }
+
+    pub const ALL: [ShapeKind; 5] = [
+        ShapeKind::Line,
+        ShapeKind::Arrow,
+        ShapeKind::Rectangle,
+        ShapeKind::Circle,
+        ShapeKind::Triangle,
+    ];
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StrokeStyle {
+    pub pen_type: PenType,
+    pub color: [u8; 4],
+    pub size: f32,
+    pub opacity: f32,
+}
+
+impl Default for StrokeStyle {
+    fn default() -> Self {
+        Self {
+            pen_type: PenType::Fountain,
+            color: [30, 41, 59, 255],
+            size: 3.5,
+            opacity: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Stroke {
+    pub id: String,
+    pub layer_id: String,
+    pub points: Vec<Point>,
+    pub style: StrokeStyle,
+    pub created_at: i64,
+}
+
+impl Stroke {
+    pub fn new(layer_id: impl Into<String>, points: Vec<Point>, style: StrokeStyle) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            layer_id: layer_id.into(),
+            points,
+            style,
+            created_at: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum PaperPattern {
+    Blank,
+    Ruled,
+    Grid,
+    Dotted,
+    Cornell,
+    Isometric,
+    Music,
+    DailyJournal,
+    MeetingNotes,
+    LectureNotes,
+    CodeSplit,
+}
+
+impl PaperPattern {
+    pub const ALL: [PaperPattern; 11] = [
+        PaperPattern::Blank,
+        PaperPattern::Ruled,
+        PaperPattern::Grid,
+        PaperPattern::Dotted,
+        PaperPattern::Cornell,
+        PaperPattern::Isometric,
+        PaperPattern::Music,
+        PaperPattern::DailyJournal,
+        PaperPattern::MeetingNotes,
+        PaperPattern::LectureNotes,
+        PaperPattern::CodeSplit,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PaperPattern::Blank => "Blank Canvas",
+            PaperPattern::Ruled => "College Ruled",
+            PaperPattern::Grid => "Square Grid",
+            PaperPattern::Dotted => "Bullet Dot Grid",
+            PaperPattern::Cornell => "Cornell Notes",
+            PaperPattern::Isometric => "Isometric Grid",
+            PaperPattern::Music => "Music Manuscript",
+            PaperPattern::DailyJournal => "Daily Reflection",
+            PaperPattern::MeetingNotes => "Meeting Minutes",
+            PaperPattern::LectureNotes => "Lecture Notes",
+            PaperPattern::CodeSplit => "Code & Ink Split",
+        }
+    }
+
+    pub fn category(self) -> &'static str {
+        match self {
+            PaperPattern::Blank
+            | PaperPattern::Ruled
+            | PaperPattern::Grid
+            | PaperPattern::Dotted => "Standard",
+            PaperPattern::Cornell
+            | PaperPattern::DailyJournal
+            | PaperPattern::MeetingNotes
+            | PaperPattern::LectureNotes
+            | PaperPattern::CodeSplit => "Productivity & Study",
+            PaperPattern::Isometric | PaperPattern::Music => "Specialized",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum PaperTheme {
+    White,
+    Ivory,
+    LegalYellow,
+    DarkSlate,
+    OledBlack,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PaperThemePalette {
+    pub bg: [u8; 4],
+    pub line: [u8; 4],
+    pub accent: [u8; 4],
+    pub default_ink: [u8; 4],
+    pub is_dark: bool,
+}
+
+impl PaperTheme {
+    pub const ALL: [PaperTheme; 5] = [
+        PaperTheme::White,
+        PaperTheme::Ivory,
+        PaperTheme::LegalYellow,
+        PaperTheme::DarkSlate,
+        PaperTheme::OledBlack,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PaperTheme::White => "Clean White",
+            PaperTheme::Ivory => "Warm Ivory",
+            PaperTheme::LegalYellow => "Legal Yellow",
+            PaperTheme::DarkSlate => "Dark Slate",
+            PaperTheme::OledBlack => "OLED Black",
+        }
+    }
+
+    pub fn palette(self) -> PaperThemePalette {
+        match self {
+            PaperTheme::White => PaperThemePalette {
+                bg: [255, 255, 255, 255],
+                line: [219, 228, 240, 255],
+                accent: [244, 114, 134, 255],
+                default_ink: [24, 32, 48, 255],
+                is_dark: false,
+            },
+            PaperTheme::Ivory => PaperThemePalette {
+                bg: [252, 248, 236, 255],
+                line: [227, 217, 194, 255],
+                accent: [217, 119, 102, 255],
+                default_ink: [41, 37, 36, 255],
+                is_dark: false,
+            },
+            PaperTheme::LegalYellow => PaperThemePalette {
+                bg: [254, 247, 198, 255],
+                line: [222, 210, 140, 255],
+                accent: [220, 88, 96, 255],
+                default_ink: [28, 35, 52, 255],
+                is_dark: false,
+            },
+            PaperTheme::DarkSlate => PaperThemePalette {
+                bg: [24, 29, 41, 255],
+                line: [46, 55, 76, 255],
+                accent: [129, 140, 248, 255],
+                default_ink: [238, 242, 255, 255],
+                is_dark: true,
+            },
+            PaperTheme::OledBlack => PaperThemePalette {
+                bg: [7, 8, 12, 255],
+                line: [32, 36, 48, 255],
+                accent: [99, 102, 241, 255],
+                default_ink: [244, 244, 248, 255],
+                is_dark: true,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TextBlock {
+    pub id: String,
+    pub layer_id: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub text: String,
+    pub font_size: f32,
+    pub color: [u8; 4],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CodeBlock {
+    pub id: String,
+    pub layer_id: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub language: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ImageElement {
+    pub id: String,
+    pub layer_id: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub base64_data: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CanvasLayer {
+    pub id: String,
+    pub name: String,
+    pub visible: bool,
+    pub locked: bool,
+    pub opacity: f32,
+}
+
+impl CanvasLayer {
+    pub fn default_layers() -> Vec<Self> {
+        vec![
+            Self {
+                id: "layer-1".to_string(),
+                name: "Layer 1 (Background)".to_string(),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+            },
+            Self {
+                id: "layer-2".to_string(),
+                name: "Layer 2 (Notes & Ink)".to_string(),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+            },
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PdfPageBacking {
+    pub pdf_name: String,
+    pub page_index: usize,
+    pub original_width: f32,
+    pub original_height: f32,
+    pub extracted_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PageSnapshot {
+    pub id: String,
+    pub timestamp: i64,
+    pub label: String,
+    pub stroke_count: usize,
+    pub page_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Page {
+    pub id: String,
+    pub title: String,
+    pub pattern: PaperPattern,
+    pub theme: PaperTheme,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub pdf_backing: Option<PdfPageBacking>,
+    pub layers: Vec<CanvasLayer>,
+    pub active_layer_id: String,
+    pub strokes: Vec<Stroke>,
+    pub text_blocks: Vec<TextBlock>,
+    pub code_blocks: Vec<CodeBlock>,
+    pub images: Vec<ImageElement>,
+    #[serde(default)]
+    pub ai_transcription: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub snapshots: Vec<PageSnapshot>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl Page {
+    pub fn new(title: impl Into<String>, pattern: PaperPattern, theme: PaperTheme) -> Self {
+        let now = chrono::Utc::now().timestamp_millis();
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: title.into(),
+            pattern,
+            theme,
+            width: 820.0,
+            height: 1160.0,
+            pdf_backing: None,
+            layers: CanvasLayer::default_layers(),
+            active_layer_id: "layer-2".to_string(),
+            strokes: Vec::new(),
+            text_blocks: Vec::new(),
+            code_blocks: Vec::new(),
+            images: Vec::new(),
+            ai_transcription: None,
+            tags: Vec::new(),
+            pinned: false,
+            snapshots: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    pub fn active_layer_locked(&self) -> bool {
+        self.layers
+            .iter()
+            .find(|l| l.id == self.active_layer_id)
+            .is_some_and(|l| l.locked)
+    }
+
+    pub fn touch(&mut self) {
+        self.updated_at = chrono::Utc::now().timestamp_millis();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Section {
+    pub id: String,
+    pub title: String,
+    pub pages: Vec<Page>,
+    pub active_page_index: usize,
+}
+
+impl Section {
+    pub fn new(title: impl Into<String>, first_page: Page) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: title.into(),
+            pages: vec![first_page],
+            active_page_index: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Notebook {
+    pub id: String,
+    pub title: String,
+    pub color: [u8; 4],
+    pub sections: Vec<Section>,
+    pub active_section_id: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl Notebook {
+    pub fn new(
+        title: impl Into<String>,
+        color: [u8; 4],
+        pattern: PaperPattern,
+        theme: PaperTheme,
+    ) -> Self {
+        let now = chrono::Utc::now().timestamp_millis();
+        let page = Page::new("Untitled Note", pattern, theme);
+        let section = Section::new("Notes", page);
+        let active_section_id = section.id.clone();
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: title.into(),
+            color,
+            sections: vec![section],
+            active_section_id,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    pub fn total_pages(&self) -> usize {
+        self.sections.iter().map(|s| s.pages.len()).sum()
+    }
+
+    pub fn active_section(&self) -> &Section {
+        self.sections
+            .iter()
+            .find(|s| s.id == self.active_section_id)
+            .unwrap_or(&self.sections[0])
+    }
+
+    pub fn active_section_mut(&mut self) -> &mut Section {
+        let target = self.active_section_id.clone();
+        if let Some(idx) = self.sections.iter().position(|s| s.id == target) {
+            &mut self.sections[idx]
+        } else {
+            &mut self.sections[0]
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ViewMode {
+    Classic,
+    Infinite,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum UiTheme {
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub view_mode: ViewMode,
+    pub ui_theme: UiTheme,
+    pub auto_snap_shapes: bool,
+    pub palm_rejection: bool,
+    pub ollama_host: String,
+    pub preferred_ocr_model: String,
+    pub preferred_chat_model: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            view_mode: ViewMode::Classic,
+            ui_theme: UiTheme::Dark,
+            auto_snap_shapes: true,
+            palm_rejection: true,
+            ollama_host: "http://localhost:11434".to_string(),
+            preferred_ocr_model: "moondream".to_string(),
+            preferred_chat_model: "llama3.2:1b".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceData {
+    pub version: u32,
+    pub notebooks: Vec<Notebook>,
+    pub active_notebook_id: String,
+    #[serde(default)]
+    pub settings: AppSettings,
+}
+
+impl WorkspaceData {
+    pub fn default_initial() -> Self {
+        let nb = Notebook::new(
+            "My Notes",
+            [99, 102, 241, 255],
+            PaperPattern::Ruled,
+            PaperTheme::White,
+        );
+        let active_id = nb.id.clone();
+        Self {
+            version: 2,
+            notebooks: vec![nb],
+            active_notebook_id: active_id,
+            settings: AppSettings::default(),
+        }
+    }
+
+    pub fn ensure_valid(&mut self) {
+        if self.notebooks.is_empty() {
+            let nb = Notebook::new(
+                "My Notes",
+                [99, 102, 241, 255],
+                PaperPattern::Ruled,
+                PaperTheme::White,
+            );
+            self.active_notebook_id = nb.id.clone();
+            self.notebooks.push(nb);
+        }
+        if !self.notebooks.iter().any(|n| n.id == self.active_notebook_id) {
+            self.active_notebook_id = self.notebooks[0].id.clone();
+        }
+        for nb in &mut self.notebooks {
+            if nb.sections.is_empty() {
+                let page = Page::new("Untitled Note", PaperPattern::Ruled, PaperTheme::White);
+                let sec = Section::new("Notes", page);
+                nb.active_section_id = sec.id.clone();
+                nb.sections.push(sec);
+            }
+            for sec in &mut nb.sections {
+                if sec.pages.is_empty() {
+                    sec.pages.push(Page::new(
+                        "Untitled Note",
+                        PaperPattern::Ruled,
+                        PaperTheme::White,
+                    ));
+                }
+                if sec.active_page_index >= sec.pages.len() {
+                    sec.active_page_index = sec.pages.len() - 1;
+                }
+                for page in &mut sec.pages {
+                    if page.layers.is_empty() {
+                        page.layers = CanvasLayer::default_layers();
+                    }
+                    if !page.layers.iter().any(|l| l.id == page.active_layer_id) {
+                        page.active_layer_id = page.layers.last().unwrap().id.clone();
+                    }
+                }
+            }
+        }
+    }
+}
