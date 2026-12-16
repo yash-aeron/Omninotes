@@ -152,7 +152,12 @@ cargo build --release
 | `6` / `7` / `8` | Select Eraser, Lasso, or Shape tool |
 | `T` / `L` | Switch to Study Tape or Laser Pointer |
 | `Space` (hold) / Middle drag | Pan canvas |
-| `Ctrl + Scroll` | Zoom canvas |
+| Two-finger touchpad scroll | Pan canvas vertically and horizontally (`Shift + Wheel` pans horizontally) |
+| Two-finger horizontal swipe | Turn to previous or next page when page fits width |
+| Pinch / `Ctrl + Scroll` / `Ctrl + +` or `-` | Zoom canvas anchored at cursor |
+| `ArrowUp` / `ArrowDown` / `ArrowLeft` / `ArrowRight` | Pan canvas (hold `Shift` for faster steps) and turn pages at page edges |
+| `PageUp` / `PageDown` (`Alt + Left` / `Right`) | Jump to previous or next page |
+| `Home` / `End` (`Ctrl + Home` / `End`) | Scroll to top/bottom of page (or jump to first/last page with `Ctrl`) |
 | `Ctrl + 0` | Reset canvas zoom and pan |
 | `Esc` | Dismiss open modal or popover |
 | `F11` | Toggle Distraction-Free Focus Mode |

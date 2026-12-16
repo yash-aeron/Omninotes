@@ -70,10 +70,15 @@ pub struct CanvasUiState {
     pub pdf_thumb_order: VecDeque<(String, usize)>,
     pub last_page_id: String,
     pub last_pointer_info: String,
+    pub last_viewport_size: Vec2,
+    pub horiz_swipe_accum: f32,
+    pub last_horiz_swipe: Instant,
+    pub last_page_flip: Instant,
 }
 
 impl Default for CanvasUiState {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
             zoom: 0.72,
             pan: Vec2::ZERO,
@@ -111,6 +116,10 @@ impl Default for CanvasUiState {
             pdf_thumb_order: VecDeque::new(),
             last_page_id: String::new(),
             last_pointer_info: "Ready".to_string(),
+            last_viewport_size: Vec2::new(900.0, 640.0),
+            horiz_swipe_accum: 0.0,
+            last_horiz_swipe: now,
+            last_page_flip: now - Duration::from_secs(1),
         }
     }
 }
@@ -119,6 +128,57 @@ impl CanvasUiState {
     pub fn reset_view(&mut self) {
         self.zoom = 0.72;
         self.pan = Vec2::ZERO;
+    }
+
+    pub fn page_base_origin(
+        canvas_rect: Rect,
+        page_size: Vec2,
+        zoom: f32,
+        view_mode: ViewMode,
+    ) -> Pos2 {
+        match view_mode {
+            ViewMode::Classic => Pos2::new(
+                canvas_rect.left() + (canvas_rect.width() - page_size.x * zoom) * 0.5,
+                canvas_rect.top() + 28.0,
+            ),
+            ViewMode::Infinite => Pos2::new(
+                canvas_rect.left() + (canvas_rect.width() - page_size.x * zoom) * 0.5,
+                canvas_rect.top() + (canvas_rect.height() - page_size.y * zoom) * 0.5,
+            ),
+        }
+    }
+
+    pub fn clamp_pan(&mut self, viewport: Vec2, page_size: Vec2, view_mode: ViewMode) {
+        if view_mode != ViewMode::Classic {
+            return;
+        }
+        let scaled_w = page_size.x * self.zoom;
+        let scaled_h = page_size.y * self.zoom;
+        let max_x = ((scaled_w - viewport.x) * 0.5 + 48.0).max(0.0);
+        self.pan.x = if scaled_w <= viewport.x + 8.0 {
+            0.0
+        } else {
+            self.pan.x.clamp(-max_x, max_x)
+        };
+        let min_y = (viewport.y - scaled_h - 64.0).min(0.0);
+        self.pan.y = self.pan.y.clamp(min_y, 0.0);
+    }
+
+    pub fn zoom_around_screen_pos(
+        &mut self,
+        new_zoom: f32,
+        anchor_scr: Pos2,
+        canvas_rect: Rect,
+        page_size: Vec2,
+        view_mode: ViewMode,
+    ) {
+        let old_origin =
+            Self::page_base_origin(canvas_rect, page_size, self.zoom, view_mode) + self.pan;
+        let page_pt = (anchor_scr - old_origin) / self.zoom.max(0.01);
+        self.zoom = new_zoom.clamp(0.25, 3.5);
+        let new_base = Self::page_base_origin(canvas_rect, page_size, self.zoom, view_mode);
+        self.pan = (anchor_scr - new_base) - page_pt * self.zoom;
+        self.clamp_pan(canvas_rect.size(), page_size, view_mode);
     }
 
     pub fn invalidate_stroke_cache(&mut self) {
@@ -161,6 +221,8 @@ pub enum CanvasEvent {
     SaveCustomElement(Vec<Stroke>),
     RelinkPdf(String),
     RetryPdfRender(String),
+    NextPage,
+    PrevPage,
 }
 
 fn get_or_build_ribbon<'a>(
@@ -285,37 +347,106 @@ pub fn show_stylus_canvas(
     }
 
     let canvas_rect = ui.available_rect_before_wrap();
+    state.last_viewport_size = canvas_rect.size();
+    let page_size = Vec2::new(page.width, page.height);
+    if state.last_horiz_swipe.elapsed() > Duration::from_millis(260) {
+        state.horiz_swipe_accum = 0.0;
+    }
     let response = ui.allocate_rect(canvas_rect, Sense::click_and_drag());
 
-    // Zoom with Ctrl+Scroll or Mouse Wheel when hovering canvas
+    // Touchpad 2D pan, horizontal swipe page flip, pinch-to-zoom & mouse wheel navigation
     if response.hovered() && !modal_open {
-        let scroll_delta = ctx.input(|i| i.raw_scroll_delta);
-        let zoom_delta = ctx.input(|i| i.zoom_delta());
-        if (zoom_delta - 1.0).abs() > 0.001 {
-            state.zoom = (state.zoom * zoom_delta).clamp(0.25, 3.5);
-        } else if scroll_delta.y.abs() > 0.1 {
-            let ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-            if ctrl || view_mode == ViewMode::Infinite {
-                let factor = (1.0 + scroll_delta.y * 0.0015).clamp(0.85, 1.15);
-                state.zoom = (state.zoom * factor).clamp(0.25, 3.5);
+        let (raw_scroll, smooth_scroll, zoom_delta, multi_touch, hover_pos, ctrl, shift) =
+            ctx.input(|i| {
+                (
+                    i.raw_scroll_delta,
+                    i.smooth_scroll_delta,
+                    i.zoom_delta(),
+                    i.multi_touch(),
+                    i.pointer.hover_pos(),
+                    i.modifiers.ctrl || i.modifiers.command,
+                    i.modifiers.shift,
+                )
+            });
+
+        if let Some(mt) = multi_touch {
+            if (mt.zoom_delta - 1.0).abs() > 0.001 {
+                state.zoom_around_screen_pos(
+                    state.zoom * mt.zoom_delta,
+                    mt.start_pos,
+                    canvas_rect,
+                    page_size,
+                    view_mode,
+                );
+            }
+            if mt.translation_delta.length_sq() > 0.01 {
+                state.pan += mt.translation_delta;
+                state.clamp_pan(canvas_rect.size(), page_size, view_mode);
+            }
+        } else if (zoom_delta - 1.0).abs() > 0.001 {
+            let anchor = hover_pos.unwrap_or_else(|| canvas_rect.center());
+            state.zoom_around_screen_pos(
+                state.zoom * zoom_delta,
+                anchor,
+                canvas_rect,
+                page_size,
+                view_mode,
+            );
+        } else if ctrl && raw_scroll.y.abs() > 0.1 {
+            let anchor = hover_pos.unwrap_or_else(|| canvas_rect.center());
+            let factor = (1.0 + raw_scroll.y * 0.0018).clamp(0.82, 1.22);
+            state.zoom_around_screen_pos(
+                state.zoom * factor,
+                anchor,
+                canvas_rect,
+                page_size,
+                view_mode,
+            );
+        } else {
+            let delta = if smooth_scroll.length_sq() > 0.001 {
+                smooth_scroll
             } else {
-                state.pan.y += scroll_delta.y * 0.7;
+                raw_scroll
+            };
+            if delta.length_sq() > 0.001 {
+                let (dx, dy) = if shift && delta.x.abs() < 0.1 {
+                    (delta.y, 0.0)
+                } else {
+                    (delta.x, delta.y)
+                };
+
+                let fits_width = page_size.x * state.zoom <= canvas_rect.width() + 8.0;
+                if view_mode == ViewMode::Classic
+                    && fits_width
+                    && dx.abs() > dy.abs() * 1.4
+                    && dx.abs() > 0.5
+                {
+                    state.horiz_swipe_accum += dx;
+                    state.last_horiz_swipe = Instant::now();
+                    if state.last_page_flip.elapsed() >= Duration::from_millis(350) {
+                        if state.horiz_swipe_accum <= -90.0 {
+                            state.horiz_swipe_accum = 0.0;
+                            state.last_page_flip = Instant::now();
+                            event = CanvasEvent::NextPage;
+                        } else if state.horiz_swipe_accum >= 90.0 {
+                            state.horiz_swipe_accum = 0.0;
+                            state.last_page_flip = Instant::now();
+                            event = CanvasEvent::PrevPage;
+                        }
+                    }
+                } else {
+                    state.pan.x += dx;
+                    state.pan.y += dy;
+                    state.clamp_pan(canvas_rect.size(), page_size, view_mode);
+                }
             }
         }
     }
 
-    let scaled_w = page.width * state.zoom;
-    let scaled_h = page.height * state.zoom;
-    let page_origin = match view_mode {
-        ViewMode::Classic => Pos2::new(
-            canvas_rect.left() + ((canvas_rect.width() - scaled_w) * 0.5) + state.pan.x,
-            canvas_rect.top() + 28.0 + state.pan.y,
-        ),
-        ViewMode::Infinite => Pos2::new(
-            canvas_rect.left() + ((canvas_rect.width() - scaled_w) * 0.5) + state.pan.x,
-            canvas_rect.top() + ((canvas_rect.height() - scaled_h) * 0.5) + state.pan.y,
-        ),
-    };
+    let scaled_w = page_size.x * state.zoom;
+    let scaled_h = page_size.y * state.zoom;
+    let page_origin = CanvasUiState::page_base_origin(canvas_rect, page_size, state.zoom, view_mode)
+        + state.pan;
     let page_rect = Rect::from_min_size(page_origin, Vec2::new(scaled_w, scaled_h));
 
     let painter = ui.painter_at(canvas_rect);
@@ -1357,11 +1488,14 @@ pub fn show_stylus_canvas(
     let over_zoom_box = state.zoom_window_open
         && pointer_pos.is_some_and(|p| p.y >= canvas_rect.bottom() - 220.0);
 
+    let multi_touch_active = ctx.input(|i| i.multi_touch().is_some());
+
     if is_pan_active && !modal_open {
         if response.dragged() {
             state.pan += response.drag_delta();
+            state.clamp_pan(canvas_rect.size(), page_size, view_mode);
         }
-    } else if time_lapse_progress.is_none() && !modal_open && !over_zoom_box {
+    } else if time_lapse_progress.is_none() && !modal_open && !over_zoom_box && !multi_touch_active {
         let t_ms = now_ms().max(0) as u64;
         let to_local = |pos: Pos2| -> (f32, f32) {
             (
@@ -1647,4 +1781,59 @@ pub fn show_stylus_canvas(
     }
 
     event
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_around_keeps_anchor_point_fixed() {
+        let mut st = CanvasUiState::default();
+        let canvas_rect = Rect::from_min_size(Pos2::new(248.0, 90.0), Vec2::new(960.0, 650.0));
+        let page_size = Vec2::new(820.0, 1160.0);
+        let anchor = Pos2::new(720.0, 410.0);
+
+        // First pan up so zoomed anchor doesn't hit clamp boundary
+        st.zoom = 1.6;
+        st.pan = Vec2::new(-80.0, -140.0);
+        let before_origin =
+            CanvasUiState::page_base_origin(canvas_rect, page_size, st.zoom, ViewMode::Classic)
+                + st.pan;
+        let before_page_pt = (anchor - before_origin) / st.zoom;
+
+        st.zoom_around_screen_pos(2.1, anchor, canvas_rect, page_size, ViewMode::Classic);
+        let after_origin =
+            CanvasUiState::page_base_origin(canvas_rect, page_size, st.zoom, ViewMode::Classic)
+                + st.pan;
+        let after_page_pt = (anchor - after_origin) / st.zoom;
+
+        assert!((after_page_pt.x - before_page_pt.x).abs() < 0.05);
+        assert!((after_page_pt.y - before_page_pt.y).abs() < 0.05);
+    }
+
+    #[test]
+    fn clamp_pan_keeps_classic_page_in_bounds() {
+        let mut st = CanvasUiState {
+            zoom: 0.72,
+            pan: Vec2::new(500.0, 200.0),
+            ..Default::default()
+        };
+        let viewport = Vec2::new(960.0, 650.0);
+        let page_size = Vec2::new(820.0, 1160.0);
+        st.clamp_pan(viewport, page_size, ViewMode::Classic);
+
+        // Width 820 * 0.72 = 590.4 fits inside 960 -> horizontal pan centered at 0.0; vertical top clamped at 0.0
+        assert_eq!(st.pan.x, 0.0);
+        assert_eq!(st.pan.y, 0.0);
+
+        // When zoomed in wider than viewport, horizontal & vertical panning stay within bounds
+        st.zoom = 2.0;
+        st.pan = Vec2::new(9999.0, -9999.0);
+        st.clamp_pan(viewport, page_size, ViewMode::Classic);
+        let expected_max_x = (820.0 * 2.0 - 960.0) * 0.5 + 48.0;
+        let expected_min_y = 650.0 - 1160.0 * 2.0 - 64.0;
+        assert!((st.pan.x - expected_max_x).abs() < 0.01);
+        assert!((st.pan.y - expected_min_y).abs() < 0.01);
+    }
 }

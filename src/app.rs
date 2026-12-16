@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use eframe::egui::{self, Color32, CornerRadius, Key, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Key, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 use uuid::Uuid;
 
 use crate::engine::export::{
@@ -270,6 +270,7 @@ impl OmninotesApp {
             || self.flashcards_state.is_open
             || self.lock_modal.is_open
             || self.show_layers
+            || self.pdf_import_status.is_some()
     }
 
     fn poll_background_workers(&mut self, ctx: &egui::Context) {
@@ -441,6 +442,31 @@ impl OmninotesApp {
         self.show_history_modal = false;
     }
 
+    fn navigate_page_delta(&mut self, delta: isize) -> bool {
+        let switched = {
+            let sec = self.active_nb_mut().active_section_mut();
+            let count = sec.pages.len();
+            if count == 0 {
+                false
+            } else {
+                let target = (sec.active_page_index as isize + delta)
+                    .clamp(0, (count - 1) as isize) as usize;
+                if target != sec.active_page_index {
+                    sec.active_page_index = target;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if switched {
+            self.canvas_state.pan = Vec2::ZERO;
+            self.canvas_state.invalidate_stroke_cache();
+            self.sync_default_ink_for_page();
+        }
+        switched
+    }
+
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.cmd_palette.is_open {
@@ -517,6 +543,98 @@ impl OmninotesApp {
         }
         if ctrl && ctx.input(|i| i.key_pressed(Key::Num0)) {
             self.canvas_state.reset_view();
+        }
+        if !wants_kb && !self.any_modal_open() {
+            let alt = ctx.input(|i| i.modifiers.alt);
+            let view_mode = self.workspace.settings.view_mode;
+            let page_size = {
+                let p = self.active_page();
+                Vec2::new(p.width, p.height)
+            };
+            let vp = self.canvas_state.last_viewport_size;
+            let v_rect = Rect::from_min_size(Pos2::ZERO, vp);
+
+            if ctrl && ctx.input(|i| i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
+                let next_z = self.canvas_state.zoom * 1.15;
+                self.canvas_state
+                    .zoom_around_screen_pos(next_z, v_rect.center(), v_rect, page_size, view_mode);
+            }
+            if ctrl && ctx.input(|i| i.key_pressed(Key::Minus)) {
+                let next_z = self.canvas_state.zoom / 1.15;
+                self.canvas_state
+                    .zoom_around_screen_pos(next_z, v_rect.center(), v_rect, page_size, view_mode);
+            }
+
+            if ctx.input(|i| i.key_pressed(Key::PageDown))
+                || ((ctrl || alt) && ctx.input(|i| i.key_pressed(Key::ArrowRight)))
+            {
+                self.navigate_page_delta(1);
+            } else if ctx.input(|i| i.key_pressed(Key::PageUp))
+                || ((ctrl || alt) && ctx.input(|i| i.key_pressed(Key::ArrowLeft)))
+            {
+                self.navigate_page_delta(-1);
+            } else if ctrl && ctx.input(|i| i.key_pressed(Key::Home)) {
+                let cur = self.active_nb().active_section().active_page_index as isize;
+                self.navigate_page_delta(-cur);
+            } else if ctrl && ctx.input(|i| i.key_pressed(Key::End)) {
+                let last = self
+                    .active_nb()
+                    .active_section()
+                    .pages
+                    .len()
+                    .saturating_sub(1) as isize;
+                let cur = self.active_nb().active_section().active_page_index as isize;
+                self.navigate_page_delta(last - cur);
+            } else if !ctrl && !alt {
+                let step = if shift { 240.0 } else { 96.0 };
+                let scaled_w = page_size.x * self.canvas_state.zoom;
+                let scaled_h = page_size.y * self.canvas_state.zoom;
+                let min_y = (vp.y - scaled_h - 64.0).min(0.0);
+                let max_x = ((scaled_w - vp.x) * 0.5 + 48.0).max(0.0);
+
+                if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+                    if view_mode == ViewMode::Infinite {
+                        self.canvas_state.pan.y -= step;
+                    } else if self.canvas_state.pan.y <= min_y + 4.0 {
+                        self.navigate_page_delta(1);
+                    } else {
+                        self.canvas_state.pan.y = (self.canvas_state.pan.y - step).max(min_y);
+                    }
+                }
+                if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+                    if view_mode == ViewMode::Infinite {
+                        self.canvas_state.pan.y += step;
+                    } else if self.canvas_state.pan.y >= -4.0 {
+                        self.navigate_page_delta(-1);
+                    } else {
+                        self.canvas_state.pan.y = (self.canvas_state.pan.y + step).min(0.0);
+                    }
+                }
+                if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
+                    if view_mode == ViewMode::Infinite {
+                        self.canvas_state.pan.x -= step;
+                    } else if scaled_w <= vp.x + 8.0 || self.canvas_state.pan.x <= -max_x + 4.0 {
+                        self.navigate_page_delta(1);
+                    } else {
+                        self.canvas_state.pan.x = (self.canvas_state.pan.x - step).max(-max_x);
+                    }
+                }
+                if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                    if view_mode == ViewMode::Infinite {
+                        self.canvas_state.pan.x += step;
+                    } else if scaled_w <= vp.x + 8.0 || self.canvas_state.pan.x >= max_x - 4.0 {
+                        self.navigate_page_delta(-1);
+                    } else {
+                        self.canvas_state.pan.x = (self.canvas_state.pan.x + step).min(max_x);
+                    }
+                }
+                if ctx.input(|i| i.key_pressed(Key::Home)) {
+                    self.canvas_state.pan.y = 0.0;
+                }
+                if ctx.input(|i| i.key_pressed(Key::End)) {
+                    self.canvas_state.pan.y = min_y;
+                }
+            }
         }
         if !wants_kb && !ctrl {
             let tool = if ctx.input(|i| i.key_pressed(Key::Num1)) {
@@ -1620,6 +1738,7 @@ impl eframe::App for OmninotesApp {
                             PagesPanelAction::None => {}
                             PagesPanelAction::SelectPage(idx) => {
                                 self.active_nb_mut().active_section_mut().active_page_index = idx;
+                                self.canvas_state.pan = Vec2::ZERO;
                                 self.sync_default_ink_for_page();
                             }
                             PagesPanelAction::DuplicatePage(idx) => {
@@ -1839,10 +1958,7 @@ impl eframe::App for OmninotesApp {
                                     .add_enabled(page_idx > 0, egui::Button::new("<").frame(false))
                                     .clicked()
                                 {
-                                    self.active_nb_mut()
-                                        .active_section_mut()
-                                        .active_page_index -= 1;
-                                    self.sync_default_ink_for_page();
+                                    self.navigate_page_delta(-1);
                                 }
                                 ui.label(
                                     RichText::new(format!("Page {} of {}", page_idx + 1, page_count))
@@ -1855,10 +1971,7 @@ impl eframe::App for OmninotesApp {
                                     )
                                     .clicked()
                                 {
-                                    self.active_nb_mut()
-                                        .active_section_mut()
-                                        .active_page_index += 1;
-                                    self.sync_default_ink_for_page();
+                                    self.navigate_page_delta(1);
                                 }
                                 if has_pdf
                                     && ui
@@ -2007,6 +2120,12 @@ impl eframe::App for OmninotesApp {
                                 self.canvas_state.pdf_textures.retain(|(f, _), _| f != &file);
                                 self.canvas_state.pdf_thumbs.retain(|(f, _), _| f != &file);
                                 ctx.request_repaint();
+                            }
+                            CanvasEvent::NextPage => {
+                                self.navigate_page_delta(1);
+                            }
+                            CanvasEvent::PrevPage => {
+                                self.navigate_page_delta(-1);
                             }
                         }
 
