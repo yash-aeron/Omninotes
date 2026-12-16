@@ -16,12 +16,12 @@ use crate::engine::ollama::{
     pick_chat_model, pick_vision_model, AiMode, ChatMessage, OllamaClient, OllamaResponse,
 };
 use crate::engine::pdf::{PdfImportUpdate, PdfImportWorker};
-use crate::engine::pdf_render::PdfRenderWorker;
+use crate::engine::pdf_render::{inspect_pdf_page_sizes, PdfRenderWorker};
 use crate::engine::raster::render_page_to_png;
 use crate::engine::security::{
     hash_password, sanitize_filename, verify_password, MAX_BACKUP_BYTES, MAX_IMAGE_BYTES,
 };
-use crate::engine::storage::{load_workspace, save_workspace};
+use crate::engine::storage::{load_workspace, resolve_pdf_path, save_workspace, store_pdf_copy};
 use crate::history::{PageContentState, PageHistory};
 use crate::model::{
     now_ms, CustomElement, ImageElement, Notebook, Page, PageSnapshot, PaperPattern, PaperTheme,
@@ -623,6 +623,57 @@ impl OmninotesApp {
                 .to_string();
             self.pdf_import_status = Some((0, 0, name));
             self.pdf_worker.start_import(path, false);
+        }
+    }
+
+    fn relink_pdf_for_active_notebook(&mut self, target_pdf_name: &str) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PDF Document", &["pdf"])
+            .pick_file()
+        else {
+            return;
+        };
+        let stored_file = match store_pdf_copy(&path) {
+            Ok(name) => name,
+            Err(e) => {
+                self.set_toast(format!("Failed caching PDF: {e}"));
+                return;
+            }
+        };
+        let sizes = resolve_pdf_path(&stored_file)
+            .and_then(|p| inspect_pdf_page_sizes(&p).ok())
+            .unwrap_or_default();
+
+        let mut count = 0usize;
+        for sec in &mut self.active_nb_mut().sections {
+            for page in &mut sec.pages {
+                let matches = page
+                    .pdf_backing
+                    .as_ref()
+                    .is_some_and(|b| b.pdf_name == target_pdf_name);
+                if matches {
+                    if let Some(ref mut backing) = page.pdf_backing {
+                        backing.pdf_file = Some(stored_file.clone());
+                        if let Some(&(ow, oh)) = sizes.get(backing.page_index) {
+                            backing.original_width = ow;
+                            backing.original_height = oh;
+                            let aspect = (oh / ow.max(1.0)).clamp(0.4, 2.5);
+                            page.height = (page.width * aspect).round();
+                        }
+                    }
+                    page.touch();
+                    count += 1;
+                }
+            }
+        }
+
+        if count > 0 {
+            self.pdf_renderer.clear_file(&stored_file);
+            self.active_nb_mut().updated_at = now_ms();
+            self.mark_dirty();
+            self.set_toast(format!("Relinked {count} PDF pages — rendering full pages"));
+        } else {
+            self.set_toast("No matching PDF pages found in this notebook");
         }
     }
 
@@ -1947,6 +1998,15 @@ impl eframe::App for OmninotesApp {
                                 });
                                 self.mark_dirty();
                                 self.set_toast(format!("Saved '{name}' to Elements"));
+                            }
+                            CanvasEvent::RelinkPdf(pdf_name) => {
+                                self.relink_pdf_for_active_notebook(&pdf_name);
+                            }
+                            CanvasEvent::RetryPdfRender(file) => {
+                                self.pdf_renderer.clear_file(&file);
+                                self.canvas_state.pdf_textures.retain(|(f, _), _| f != &file);
+                                self.canvas_state.pdf_thumbs.retain(|(f, _), _| f != &file);
+                                ctx.request_repaint();
                             }
                         }
 

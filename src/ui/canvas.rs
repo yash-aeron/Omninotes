@@ -159,6 +159,8 @@ pub enum CanvasEvent {
     Mutated,
     Toast(String),
     SaveCustomElement(Vec<Stroke>),
+    RelinkPdf(String),
+    RetryPdfRender(String),
 }
 
 fn get_or_build_ribbon<'a>(
@@ -361,12 +363,69 @@ pub fn show_stylus_canvas(
         if let Some(ref file) = pdf.pdf_file {
             let key = (file.clone(), pdf.page_index);
             if let Some(tex) = state.pdf_textures.get(&key) {
+                let [tw, th] = tex.size();
+                let img_rect = if tw > 0 && th > 0 {
+                    let tex_aspect = th as f32 / tw as f32;
+                    let try_w = page_rect.width();
+                    let try_h = try_w * tex_aspect;
+                    let (final_w, final_h) = if try_h <= page_rect.height() + 0.5 {
+                        (try_w, try_h.min(page_rect.height()))
+                    } else {
+                        let fh = page_rect.height();
+                        ((fh / tex_aspect).min(page_rect.width()), fh)
+                    };
+                    Rect::from_center_size(page_rect.center(), Vec2::new(final_w, final_h))
+                } else {
+                    page_rect
+                };
                 painter.image(
                     tex.id(),
-                    page_rect,
+                    img_rect,
                     Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
+            } else if let Some(err_msg) = pdf_renderer.error_for(file, pdf.page_index, 1400) {
+                let banner_pos = Pos2::new(
+                    (page_rect.left() + 24.0 * state.zoom).max(canvas_rect.left() + 12.0),
+                    (page_rect.top() + 28.0 * state.zoom).max(canvas_rect.top() + 12.0),
+                );
+                egui::Area::new(egui::Id::new(("pdf_error_banner", &page.id)))
+                    .fixed_pos(banner_pos)
+                    .constrain_to(canvas_rect)
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(ui.visuals().window_fill)
+                            .stroke(EguiStroke::new(1.5_f32, ACCENT))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_max_width((page_rect.width() - 48.0).clamp(240.0, 480.0));
+                                ui.label(
+                                    egui::RichText::new("Could not render PDF page")
+                                        .strong()
+                                        .color(ACCENT),
+                                );
+                                ui.label(egui::RichText::new(err_msg).size(11.5).weak());
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Relink Source PDF...")
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(ACCENT),
+                                        )
+                                        .clicked()
+                                    {
+                                        event = CanvasEvent::RelinkPdf(pdf.pdf_name.clone());
+                                    }
+                                    if ui.button("Retry").clicked() {
+                                        event = CanvasEvent::RetryPdfRender(file.clone());
+                                    }
+                                });
+                            });
+                    });
             } else {
                 pdf_renderer.request_page(file.clone(), pdf.page_index, 1400);
                 let chip_rect = Rect::from_center_size(
@@ -387,18 +446,47 @@ pub fn show_stylus_canvas(
                 );
             }
         } else {
-            // Legacy imported PDF without cached file backing: display extracted text fallback
-            painter.text(
-                page_rect.min + Vec2::new(18.0 * state.zoom, 16.0 * state.zoom),
-                Align2::LEFT_TOP,
-                format!(
-                    "{} (Page {}) — Re-import PDF to render full PDF pages",
-                    pdf.pdf_name,
-                    pdf.page_index + 1
-                ),
-                FontId::proportional((11.5 * state.zoom).clamp(9.0, 14.0)),
-                Color32::from_rgb(157, 67, 16),
+            // Legacy imported PDF without cached file backing: offer in-place Relink + text fallback
+            let banner_pos = Pos2::new(
+                (page_rect.left() + 18.0 * state.zoom).max(canvas_rect.left() + 12.0),
+                (page_rect.top() + 14.0 * state.zoom).max(canvas_rect.top() + 12.0),
             );
+            egui::Area::new(egui::Id::new(("pdf_relink_banner", &page.id)))
+                .fixed_pos(banner_pos)
+                .constrain_to(canvas_rect)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(ui.visuals().window_fill)
+                        .stroke(EguiStroke::new(1.5_f32, ACCENT))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_max_width((page_rect.width() - 36.0).clamp(280.0, 560.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} (Page {}): PDF source file is not linked (images & diagrams require the original PDF).",
+                                        pdf.pdf_name,
+                                        pdf.page_index + 1
+                                    ))
+                                    .size(11.5),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Relink Source PDF...")
+                                                .size(11.5)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(ACCENT),
+                                    )
+                                    .clicked()
+                                {
+                                    event = CanvasEvent::RelinkPdf(pdf.pdf_name.clone());
+                                }
+                            });
+                        });
+                });
             if !pdf.extracted_text.is_empty() {
                 let wrap_w = (page_rect.width() - 48.0 * state.zoom).max(120.0);
                 let galley = painter.layout(
@@ -408,7 +496,7 @@ pub fn show_stylus_canvas(
                     wrap_w,
                 );
                 painter.galley(
-                    page_rect.min + Vec2::new(24.0 * state.zoom, 42.0 * state.zoom),
+                    page_rect.min + Vec2::new(24.0 * state.zoom, 78.0 * state.zoom),
                     galley,
                     Color32::from_rgb(40, 39, 38),
                 );

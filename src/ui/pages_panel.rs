@@ -419,6 +419,16 @@ fn draw_page_thumb_card(
                         } else {
                             pdf_renderer.request_page(file.clone(), pdf.page_index, 180);
                         }
+                    } else {
+                        let badge = Rect::from_center_size(rect.center(), Vec2::new(36.0, 18.0));
+                        painter.rect_filled(badge, CornerRadius::same(4), Color32::from_rgb(242, 240, 229));
+                        painter.text(
+                            badge.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "PDF",
+                            egui::FontId::proportional(10.0),
+                            Color32::from_rgb(157, 67, 16),
+                        );
                     }
                 }
 

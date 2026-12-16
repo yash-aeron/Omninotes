@@ -1,7 +1,8 @@
 use std::fmt::Write as _;
 
+use base64::Engine as _;
 use lopdf::content::{Content, Operation};
-use lopdf::{dictionary, Document, Object, Stream};
+use lopdf::{dictionary, Document, Object, ObjectId, Stream};
 
 use crate::engine::ink::{build_stroke_ribbon, stroke_to_svg_path};
 use crate::engine::pdf_render::render_pdf_page_sync;
@@ -79,7 +80,7 @@ pub fn export_notebook_to_pdf(pages: &[Page], _title: &str) -> Result<Vec<u8>, S
         ops.push(Operation::new("f", vec![]));
 
         // Embed rendered PDF backing page if available in managed cache
-        let mut backing_img_id = None;
+        let mut xobjects: Vec<(String, ObjectId)> = Vec::new();
         if let Some(ref pdf) = page.pdf_backing {
             if let Some(ref file) = pdf.pdf_file {
                 if let Some(path) = resolve_pdf_path(file) {
@@ -110,7 +111,7 @@ pub fn export_notebook_to_pdf(pages: &[Page], _title: &str) -> Result<Vec<u8>, S
                                 },
                                 jpg,
                             ));
-                            backing_img_id = Some(xobj_id);
+                            xobjects.push(("Im0".to_string(), xobj_id));
                             ops.push(Operation::new("q", vec![]));
                             ops.push(Operation::new(
                                 "cm",
@@ -120,6 +121,71 @@ pub fn export_notebook_to_pdf(pages: &[Page], _title: &str) -> Result<Vec<u8>, S
                             ops.push(Operation::new("Q", vec![]));
                         }
                     }
+                }
+            }
+        }
+
+        // Embed pasted canvas images on visible layers
+        for layer in &page.layers {
+            if !layer.visible {
+                continue;
+            }
+            for img_el in page.images.iter().filter(|i| i.layer_id == layer.id) {
+                let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&img_el.base64_data)
+                else {
+                    continue;
+                };
+                let Ok(dyn_img) = image::load_from_memory(&raw) else {
+                    continue;
+                };
+                let rgba_img = dyn_img.to_rgba8();
+                let iw = rgba_img.width();
+                let ih = rgba_img.height();
+                if iw == 0 || ih == 0 {
+                    continue;
+                }
+                let mut rgb = Vec::with_capacity((iw * ih * 3) as usize);
+                for px in rgba_img.as_raw().as_chunks::<4>().0 {
+                    let a = px[3] as f32 / 255.0;
+                    let inv = 1.0 - a;
+                    rgb.push(((px[0] as f32 * a) + 255.0 * inv).round() as u8);
+                    rgb.push(((px[1] as f32 * a) + 255.0 * inv).round() as u8);
+                    rgb.push(((px[2] as f32 * a) + 255.0 * inv).round() as u8);
+                }
+                let mut jpg = Vec::new();
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 88);
+                if enc
+                    .encode(&rgb, iw, ih, image::ExtendedColorType::Rgb8)
+                    .is_ok()
+                {
+                    let name = format!("Im{}", xobjects.len() + 1);
+                    let xobj_id = doc.add_object(Stream::new(
+                        dictionary! {
+                            "Type" => "XObject",
+                            "Subtype" => "Image",
+                            "Width" => iw as i64,
+                            "Height" => ih as i64,
+                            "ColorSpace" => "DeviceRGB",
+                            "BitsPerComponent" => 8,
+                            "Filter" => "DCTDecode",
+                        },
+                        jpg,
+                    ));
+                    xobjects.push((name.clone(), xobj_id));
+                    ops.push(Operation::new("q", vec![]));
+                    ops.push(Operation::new(
+                        "cm",
+                        vec![
+                            img_el.width.into(),
+                            0.0.into(),
+                            0.0.into(),
+                            img_el.height.into(),
+                            img_el.x.into(),
+                            (h - img_el.y - img_el.height).into(),
+                        ],
+                    ));
+                    ops.push(Operation::new("Do", vec![name.into()]));
+                    ops.push(Operation::new("Q", vec![]));
                 }
             }
         }
@@ -236,15 +302,17 @@ pub fn export_notebook_to_pdf(pages: &[Page], _title: &str) -> Result<Vec<u8>, S
         let content = Content { operations: ops };
         let encoded = content.encode().map_err(|e| format!("PDF content encode error: {e}"))?;
         let content_id = doc.add_object(Stream::new(dictionary! {}, encoded));
-        let page_res_id = if let Some(img_id) = backing_img_id {
+        let page_res_id = if !xobjects.is_empty() {
+            let mut xdict = lopdf::Dictionary::new();
+            for (name, id) in xobjects {
+                xdict.set(name, id);
+            }
             doc.add_object(dictionary! {
                 "Font" => dictionary! {
                     "F1" => font_id,
                     "F2" => mono_font_id,
                 },
-                "XObject" => dictionary! {
-                    "Im0" => img_id,
-                },
+                "XObject" => xdict,
             })
         } else {
             resources_id

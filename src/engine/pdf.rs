@@ -3,42 +3,77 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use lopdf::Document;
 
+use crate::engine::pdf_render::inspect_pdf_page_sizes;
 use crate::engine::security::{MAX_PDF_BYTES, MAX_PDF_PAGES};
-use crate::engine::storage::store_pdf_copy;
+use crate::engine::storage::{resolve_pdf_path, store_pdf_copy};
 use crate::model::{Page, PaperPattern, PaperTheme, PdfPageBacking};
+
+fn parse_box_dims(doc: &Document, obj: &lopdf::Object) -> Option<(f32, f32)> {
+    let resolved = doc.dereference(obj).ok()?.1;
+    let arr = resolved.as_array().ok()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    let to_f32 = |o: &lopdf::Object| -> Option<f32> {
+        let val = doc.dereference(o).ok().map(|(_, inner)| inner).unwrap_or(o);
+        val.as_f32()
+            .ok()
+            .or_else(|| val.as_i64().ok().map(|v| v as f32))
+    };
+    let (x0, y0, x1, y1) = (
+        to_f32(&arr[0])?,
+        to_f32(&arr[1])?,
+        to_f32(&arr[2])?,
+        to_f32(&arr[3])?,
+    );
+    let w = (x1 - x0).abs();
+    let h = (y1 - y0).abs();
+    if w > 10.0 && h > 10.0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
 
 fn extract_media_box(doc: &Document, page_id: lopdf::ObjectId) -> (f32, f32) {
     let default_dims = (612.0_f32, 792.0_f32);
-    let Ok(page_dict) = doc.get_dictionary(page_id) else {
-        return default_dims;
-    };
-    let Ok(obj) = page_dict.get(b"MediaBox") else {
-        return default_dims;
-    };
-    let Ok(arr) = obj.as_array() else {
-        return default_dims;
-    };
-    if arr.len() != 4 {
-        return default_dims;
-    }
-    let to_f32 = |o: &lopdf::Object| -> Option<f32> {
-        o.as_f32()
-            .ok()
-            .or_else(|| o.as_i64().ok().map(|v| v as f32))
-    };
-    if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
-        to_f32(&arr[0]),
-        to_f32(&arr[1]),
-        to_f32(&arr[2]),
-        to_f32(&arr[3]),
-    ) {
-        let w = (x1 - x0).abs();
-        let h = (y1 - y0).abs();
-        if w > 10.0 && h > 10.0 {
-            return (w, h);
+    let mut found_dims: Option<(f32, f32)> = None;
+    let mut found_rotate: Option<i64> = None;
+    let mut cur_id = Some(page_id);
+
+    for _depth in 0..16 {
+        let Some(oid) = cur_id else { break };
+        let Ok(dict) = doc.get_dictionary(oid) else { break };
+        if found_dims.is_none() {
+            if let Ok(obj) = dict.get(b"CropBox") {
+                found_dims = parse_box_dims(doc, obj);
+            }
+            if found_dims.is_none() {
+                if let Ok(obj) = dict.get(b"MediaBox") {
+                    found_dims = parse_box_dims(doc, obj);
+                }
+            }
         }
+        if found_rotate.is_none() {
+            if let Ok(rot) = dict.get(b"Rotate") {
+                let r = doc.dereference(rot).ok().map(|(_, inner)| inner).unwrap_or(rot);
+                if let Ok(deg) = r.as_i64() {
+                    found_rotate = Some(deg);
+                }
+            }
+        }
+        if found_dims.is_some() && found_rotate.is_some() {
+            break;
+        }
+        cur_id = dict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
     }
-    default_dims
+
+    let (w, h) = found_dims.unwrap_or(default_dims);
+    if matches!(found_rotate.map(|r| r.rem_euclid(180)), Some(90)) {
+        (h, w)
+    } else {
+        (w, h)
+    }
 }
 
 /// Import a PDF from raw bytes into annotatable Omninotes pages via pure-Rust `lopdf`.
@@ -161,15 +196,84 @@ impl PdfImportWorker {
 
             let result = (|| -> Result<Vec<Page>, String> {
                 let stored_pdf_file = store_pdf_copy(&path)?;
+                let resolved_path = resolve_pdf_path(&stored_pdf_file);
                 let bytes = std::fs::read(&path)
                     .map_err(|e| format!("Could not read PDF file: {e}"))?;
-                import_pdf_bytes_with_progress(&bytes, &title, Some(stored_pdf_file), |cur, tot| {
-                    let _ = tx.send(PdfImportUpdate::Progress {
-                        current: cur,
-                        total: tot,
-                        filename: title.clone(),
-                    });
-                })
+
+                let mut pages = match import_pdf_bytes_with_progress(
+                    &bytes,
+                    &title,
+                    Some(stored_pdf_file.clone()),
+                    |cur, tot| {
+                        let _ = tx.send(PdfImportUpdate::Progress {
+                            current: cur,
+                            total: tot,
+                            filename: title.clone(),
+                        });
+                    },
+                ) {
+                    Ok(p) => p,
+                    Err(lopdf_err) => {
+                        if let Some(ref rp) = resolved_path {
+                            let sizes = inspect_pdf_page_sizes(rp).map_err(|win_err| {
+                                format!("{lopdf_err}; native renderer error: {win_err}")
+                            })?;
+                            let total = sizes.len();
+                            if total == 0 {
+                                return Err("PDF contains no pages".to_string());
+                            }
+                            if total > MAX_PDF_PAGES {
+                                return Err(format!(
+                                    "PDF has {total} pages, exceeding safety cap of {MAX_PDF_PAGES}"
+                                ));
+                            }
+                            let mut fallback_pages = Vec::with_capacity(total);
+                            for (idx, (orig_w, orig_h)) in sizes.into_iter().enumerate() {
+                                let target_width = 820.0_f32;
+                                let aspect = (orig_h / orig_w.max(1.0)).clamp(0.4, 2.5);
+                                let target_height = (target_width * aspect).round();
+                                let page_title = if total == 1 {
+                                    title.clone()
+                                } else {
+                                    format!("{title} — Page {}", idx + 1)
+                                };
+                                let mut page =
+                                    Page::new(page_title, PaperPattern::Blank, PaperTheme::White);
+                                page.width = target_width;
+                                page.height = target_height;
+                                page.pdf_backing = Some(PdfPageBacking {
+                                    pdf_name: title.clone(),
+                                    pdf_file: Some(stored_pdf_file.clone()),
+                                    page_index: idx,
+                                    original_width: orig_w,
+                                    original_height: orig_h,
+                                    extracted_text: String::new(),
+                                });
+                                fallback_pages.push(page);
+                            }
+                            fallback_pages
+                        } else {
+                            return Err(lopdf_err);
+                        }
+                    }
+                };
+
+                if let Some(ref rp) = resolved_path {
+                    if let Ok(sizes) = inspect_pdf_page_sizes(rp) {
+                        if sizes.len() == pages.len() {
+                            for (page, (orig_w, orig_h)) in pages.iter_mut().zip(sizes) {
+                                let aspect = (orig_h / orig_w.max(1.0)).clamp(0.4, 2.5);
+                                page.height = (page.width * aspect).round();
+                                if let Some(ref mut backing) = page.pdf_backing {
+                                    backing.original_width = orig_w;
+                                    backing.original_height = orig_h;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Ok(pages)
             })();
 
             let _ = tx.send(PdfImportUpdate::Finished {
