@@ -1,6 +1,9 @@
-use eframe::egui::{self, CornerRadius, Margin, Pos2, RichText, Shape, Stroke, Vec2};
+use std::collections::{HashMap, HashSet};
+
+use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Shape, Stroke, TextureHandle, Vec2};
 
 use crate::engine::ink::{build_stroke_ribbon, ribbon_to_egui_mesh, stroke_color_with_opacity};
+use crate::engine::pdf_render::PdfRenderWorker;
 use crate::model::Page;
 use crate::ui::templates::paint_paper_template;
 use crate::ui::theme::{serif_font, ACCENT, DANGER, WARN};
@@ -9,6 +12,8 @@ pub struct PagesPanelState {
     pub grid_view: bool,
     pub pinned_only: bool,
     pub outline_view: bool,
+    pub select_mode: bool,
+    pub selected_page_ids: HashSet<String>,
     pub new_tag_buf: String,
     pub jump_page_buf: String,
 }
@@ -19,6 +24,8 @@ impl Default for PagesPanelState {
             grid_view: true,
             pinned_only: false,
             outline_view: false,
+            select_mode: false,
+            selected_page_ids: HashSet::new(),
             new_tag_buf: String::new(),
             jump_page_buf: String::new(),
         }
@@ -35,6 +42,7 @@ pub enum PagesPanelAction {
     DeletePage(usize),
     AddTagToActive(String),
     RemoveTagFromActive(String),
+    ExportSelectedPdf(Vec<usize>),
     OpenAddPageModal,
     ImportPdf,
 }
@@ -44,6 +52,8 @@ pub fn show_pages_panel(
     drawer_width: f32,
     pages: &[Page],
     active_index: usize,
+    pdf_thumbs: &HashMap<(String, usize), TextureHandle>,
+    pdf_renderer: &mut PdfRenderWorker,
     state: &mut PagesPanelState,
 ) -> PagesPanelAction {
     if drawer_width < 8.0 {
@@ -76,8 +86,66 @@ pub fn show_pages_panel(
                     {
                         state.pinned_only = !state.pinned_only;
                     }
+                    if ui
+                        .selectable_label(state.select_mode, "Select")
+                        .on_hover_text("Select pages to export together as a PDF")
+                        .clicked()
+                    {
+                        state.select_mode = !state.select_mode;
+                        if !state.select_mode {
+                            state.selected_page_ids.clear();
+                        }
+                    }
                 });
             });
+
+            if state.select_mode {
+                let sel_count = pages
+                    .iter()
+                    .filter(|p| state.selected_page_ids.contains(&p.id))
+                    .count();
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(ui.visuals().faint_bg_color)
+                    .stroke(Stroke::new(1.0_f32, ACCENT))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{sel_count} sel")).size(11.0).strong());
+                            if ui.small_button("All").clicked() {
+                                state.selected_page_ids = pages.iter().map(|p| p.id.clone()).collect();
+                            }
+                            if ui.small_button("None").clicked() {
+                                state.selected_page_ids.clear();
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        sel_count > 0,
+                                        egui::Button::new(
+                                            RichText::new("Export PDF")
+                                                .size(11.0)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(ACCENT),
+                                    )
+                                    .clicked()
+                                {
+                                    let chosen: Vec<usize> = pages
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, p)| state.selected_page_ids.contains(&p.id))
+                                        .map(|(i, _)| i)
+                                        .collect();
+                                    if !chosen.is_empty() {
+                                        action = PagesPanelAction::ExportSelectedPdf(chosen);
+                                    }
+                                }
+                            });
+                        });
+                    });
+            }
 
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -218,65 +286,103 @@ pub fn show_pages_panel(
                     });
                 });
             } else if state.grid_view {
-                // Virtualized 2-column grid for 60fps scrolling even with 2,000+ page PDF books!
+                // Virtualized 2-column grid (guaranteed <= 204px wide inside 248px drawer)
                 let row_count = indices.len().div_ceil(2);
-                let row_height = 180.0;
-                egui::ScrollArea::vertical().show_rows(ui, row_height, row_count, |ui, row_range| {
-                    for row in row_range {
-                        ui.horizontal(|ui| {
-                            for col in 0..2 {
-                                let pos = row * 2 + col;
-                                if let Some(&idx) = indices.get(pos) {
-                                    draw_page_thumb_card(
-                                        ui,
-                                        &pages[idx],
-                                        idx,
-                                        idx == active_index,
-                                        pages.len(),
-                                        &mut action,
-                                    );
+                let row_height = 158.0;
+                let mut toggle_sel_id: Option<String> = None;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_height, row_count, |ui, row_range| {
+                        for row in row_range {
+                            ui.horizontal(|ui| {
+                                for col in 0..2 {
+                                    let pos = row * 2 + col;
+                                    if let Some(&idx) = indices.get(pos) {
+                                        let p = &pages[idx];
+                                        let meta = ThumbCardMeta {
+                                            idx,
+                                            is_active: idx == active_index,
+                                            is_selected: state.selected_page_ids.contains(&p.id),
+                                            select_mode: state.select_mode,
+                                            total_pages: pages.len(),
+                                        };
+                                        if let Some(tid) = draw_page_thumb_card(
+                                            ui,
+                                            p,
+                                            meta,
+                                            pdf_thumbs,
+                                            pdf_renderer,
+                                            &mut action,
+                                        ) {
+                                            toggle_sel_id = Some(tid);
+                                        }
+                                    }
                                 }
-                            }
-                        });
-                        ui.add_space(8.0);
+                            });
+                            ui.add_space(6.0);
+                        }
+                    });
+                if let Some(tid) = toggle_sel_id {
+                    if !state.selected_page_ids.remove(&tid) {
+                        state.selected_page_ids.insert(tid);
                     }
-                });
+                }
             } else {
                 let row_height = 48.0;
-                egui::ScrollArea::vertical().show_rows(
-                    ui,
-                    row_height,
-                    indices.len(),
-                    |ui, row_range| {
+                let mut toggle_sel_id: Option<String> = None;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_height, indices.len(), |ui, row_range| {
                         for pos in row_range {
                             let idx = indices[pos];
-                            draw_page_list_row(
-                                ui,
-                                &pages[idx],
+                            let p = &pages[idx];
+                            let meta = ThumbCardMeta {
                                 idx,
-                                idx == active_index,
-                                pages.len(),
-                                &mut action,
-                            );
+                                is_active: idx == active_index,
+                                is_selected: state.selected_page_ids.contains(&p.id),
+                                select_mode: state.select_mode,
+                                total_pages: pages.len(),
+                            };
+                            if let Some(tid) = draw_page_list_row(ui, p, meta, &mut action) {
+                                toggle_sel_id = Some(tid);
+                            }
                             ui.add_space(4.0);
                         }
-                    },
-                );
+                    });
+                if let Some(tid) = toggle_sel_id {
+                    if !state.selected_page_ids.remove(&tid) {
+                        state.selected_page_ids.insert(tid);
+                    }
+                }
             }
         });
 
     action
 }
 
+struct ThumbCardMeta {
+    idx: usize,
+    is_active: bool,
+    is_selected: bool,
+    select_mode: bool,
+    total_pages: usize,
+}
+
 fn draw_page_thumb_card(
     ui: &mut egui::Ui,
     page: &Page,
-    idx: usize,
-    is_active: bool,
-    total_pages: usize,
+    meta: ThumbCardMeta,
+    pdf_thumbs: &HashMap<(String, usize), TextureHandle>,
+    pdf_renderer: &mut PdfRenderWorker,
     action: &mut PagesPanelAction,
-) {
-    let border = if is_active {
+) -> Option<String> {
+    let mut toggle_sel: Option<String> = None;
+    let highlighted = if meta.select_mode {
+        meta.is_selected
+    } else {
+        meta.is_active
+    };
+    let border = if highlighted {
         Stroke::new(2.0_f32, ACCENT)
     } else {
         ui.visuals().widgets.noninteractive.bg_stroke
@@ -285,11 +391,11 @@ fn draw_page_thumb_card(
     egui::Frame::new()
         .fill(ui.visuals().window_fill)
         .stroke(border)
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::same(6))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(5))
         .show(ui, |ui| {
-            let thumb_w = 88.0_f32;
-            let aspect = (page.height / page.width.max(1.0)).clamp(0.7, 1.45);
+            let thumb_w = 84.0_f32;
+            let aspect = (page.height / page.width.max(1.0)).clamp(0.7, 1.38);
             let thumb_h = (thumb_w * aspect).round();
             let scale = thumb_w / page.width.max(1.0);
 
@@ -299,6 +405,22 @@ fn draw_page_thumb_card(
                     ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::click());
                 let painter = ui.painter_at(rect);
                 paint_paper_template(&painter, rect, scale, page.pattern, page.theme, true);
+
+                if let Some(ref pdf) = page.pdf_backing {
+                    if let Some(ref file) = pdf.pdf_file {
+                        let key = (file.clone(), pdf.page_index);
+                        if let Some(tex) = pdf_thumbs.get(&key) {
+                            painter.image(
+                                tex.id(),
+                                rect,
+                                Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            pdf_renderer.request_page(file.clone(), pdf.page_index, 180);
+                        }
+                    }
+                }
 
                 for stroke in page.strokes.iter().take(100) {
                     let ribbon = build_stroke_ribbon(&stroke.points, &stroke.style);
@@ -311,63 +433,126 @@ fn draw_page_thumb_card(
 
                 if page.pinned {
                     painter.circle_filled(
-                        Pos2::new(rect.right() - 8.0, rect.top() + 8.0),
-                        4.0,
+                        Pos2::new(rect.right() - 7.0, rect.top() + 7.0),
+                        3.5,
                         WARN,
                     );
                 }
 
-                if resp.clicked() {
-                    *action = PagesPanelAction::SelectPage(idx);
+                if meta.select_mode {
+                    let badge_c = Pos2::new(rect.left() + 11.0, rect.top() + 11.0);
+                    if meta.is_selected {
+                        painter.circle_filled(badge_c, 7.5, ACCENT);
+                        let chk = Stroke::new(1.8_f32, Color32::WHITE);
+                        painter.line_segment(
+                            [badge_c + Vec2::new(-3.2, 0.2), badge_c + Vec2::new(-0.8, 2.8)],
+                            chk,
+                        );
+                        painter.line_segment(
+                            [badge_c + Vec2::new(-0.8, 2.8), badge_c + Vec2::new(3.6, -2.8)],
+                            chk,
+                        );
+                    } else {
+                        painter.circle_filled(
+                            badge_c,
+                            7.5,
+                            Color32::from_rgba_unmultiplied(255, 252, 240, 210),
+                        );
+                        painter.circle_stroke(badge_c, 7.5, Stroke::new(1.2_f32, ACCENT));
+                    }
                 }
 
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!("{}. {}", idx + 1, truncate(&page.title, 12)))
-                        .size(11.0)
-                        .strong(),
-                );
-                ui.horizontal(|ui| {
+                if resp.clicked() {
+                    if meta.select_mode {
+                        toggle_sel = Some(page.id.clone());
+                    } else {
+                        *action = PagesPanelAction::SelectPage(meta.idx);
+                    }
+                }
+                resp.context_menu(|ui| {
                     if ui
-                        .small_button(if page.pinned { "*" } else { "o" })
-                        .on_hover_text("Pin / Bookmark")
+                        .button(if page.pinned { "Unpin Page" } else { "Pin Page" })
                         .clicked()
                     {
-                        *action = PagesPanelAction::TogglePin(idx);
+                        *action = PagesPanelAction::TogglePin(meta.idx);
+                        ui.close_menu();
                     }
-                    if ui.small_button("Dup").on_hover_text("Duplicate page").clicked() {
-                        *action = PagesPanelAction::DuplicatePage(idx);
+                    if ui.button("Duplicate Page").clicked() {
+                        *action = PagesPanelAction::DuplicatePage(meta.idx);
+                        ui.close_menu();
                     }
-                    if idx > 0 && ui.small_button("^").on_hover_text("Move Up").clicked() {
-                        *action = PagesPanelAction::MoveUp(idx);
+                    if meta.idx > 0 && ui.button("Move Up").clicked() {
+                        *action = PagesPanelAction::MoveUp(meta.idx);
+                        ui.close_menu();
                     }
-                    if idx + 1 < total_pages
-                        && ui.small_button("v").on_hover_text("Move Down").clicked()
+                    if meta.idx + 1 < meta.total_pages && ui.button("Move Down").clicked() {
+                        *action = PagesPanelAction::MoveDown(meta.idx);
+                        ui.close_menu();
+                    }
+                    if meta.total_pages > 1
+                        && ui.button(RichText::new("Delete").color(DANGER)).clicked()
                     {
-                        *action = PagesPanelAction::MoveDown(idx);
+                        *action = PagesPanelAction::DeletePage(meta.idx);
+                        ui.close_menu();
                     }
-                    if total_pages > 1
-                        && ui
-                            .small_button(RichText::new("x").color(DANGER))
-                            .on_hover_text("Delete Page")
-                            .clicked()
-                    {
-                        *action = PagesPanelAction::DeletePage(idx);
-                    }
+                });
+
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{}. {}", meta.idx + 1, truncate(&page.title, 6)))
+                            .size(10.5)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button("...", |ui| {
+                            if ui
+                                .button(if page.pinned { "Unpin" } else { "Pin" })
+                                .clicked()
+                            {
+                                *action = PagesPanelAction::TogglePin(meta.idx);
+                                ui.close_menu();
+                            }
+                            if ui.button("Duplicate").clicked() {
+                                *action = PagesPanelAction::DuplicatePage(meta.idx);
+                                ui.close_menu();
+                            }
+                            if meta.idx > 0 && ui.button("Move Up").clicked() {
+                                *action = PagesPanelAction::MoveUp(meta.idx);
+                                ui.close_menu();
+                            }
+                            if meta.idx + 1 < meta.total_pages && ui.button("Move Down").clicked() {
+                                *action = PagesPanelAction::MoveDown(meta.idx);
+                                ui.close_menu();
+                            }
+                            if meta.total_pages > 1
+                                && ui.button(RichText::new("Delete").color(DANGER)).clicked()
+                            {
+                                *action = PagesPanelAction::DeletePage(meta.idx);
+                                ui.close_menu();
+                            }
+                        });
+                    });
                 });
             });
         });
+
+    toggle_sel
 }
 
 fn draw_page_list_row(
     ui: &mut egui::Ui,
     page: &Page,
-    idx: usize,
-    is_active: bool,
-    total_pages: usize,
+    meta: ThumbCardMeta,
     action: &mut PagesPanelAction,
-) {
-    let border = if is_active {
+) -> Option<String> {
+    let mut toggle_sel = None;
+    let highlighted = if meta.select_mode {
+        meta.is_selected
+    } else {
+        meta.is_active
+    };
+    let border = if highlighted {
         Stroke::new(1.5_f32, ACCENT)
     } else {
         ui.visuals().widgets.noninteractive.bg_stroke
@@ -379,23 +564,28 @@ fn draw_page_list_row(
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(is_active, format!("{}. {}", idx + 1, truncate(&page.title, 18)))
+                if meta.select_mode {
+                    let mut checked = meta.is_selected;
+                    if ui.checkbox(&mut checked, format!("{}. {}", meta.idx + 1, truncate(&page.title, 16))).changed() {
+                        toggle_sel = Some(page.id.clone());
+                    }
+                } else if ui
+                    .selectable_label(meta.is_active, format!("{}. {}", meta.idx + 1, truncate(&page.title, 18)))
                     .clicked()
                 {
-                    *action = PagesPanelAction::SelectPage(idx);
+                    *action = PagesPanelAction::SelectPage(meta.idx);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if total_pages > 1
+                    if meta.total_pages > 1
                         && ui.small_button(RichText::new("x").color(DANGER)).clicked()
                     {
-                        *action = PagesPanelAction::DeletePage(idx);
+                        *action = PagesPanelAction::DeletePage(meta.idx);
                     }
                     if ui.small_button("Dup").clicked() {
-                        *action = PagesPanelAction::DuplicatePage(idx);
+                        *action = PagesPanelAction::DuplicatePage(meta.idx);
                     }
                     if ui.small_button(if page.pinned { "*" } else { "o" }).clicked() {
-                        *action = PagesPanelAction::TogglePin(idx);
+                        *action = PagesPanelAction::TogglePin(meta.idx);
                     }
                 });
             });
@@ -409,6 +599,7 @@ fn draw_page_list_row(
                 .weak(),
             );
         });
+    toggle_sel
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {

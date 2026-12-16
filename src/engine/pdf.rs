@@ -4,6 +4,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use lopdf::Document;
 
 use crate::engine::security::{MAX_PDF_BYTES, MAX_PDF_PAGES};
+use crate::engine::storage::store_pdf_copy;
 use crate::model::{Page, PaperPattern, PaperTheme, PdfPageBacking};
 
 fn extract_media_box(doc: &Document, page_id: lopdf::ObjectId) -> (f32, f32) {
@@ -44,6 +45,7 @@ fn extract_media_box(doc: &Document, page_id: lopdf::ObjectId) -> (f32, f32) {
 pub fn import_pdf_bytes_with_progress<F>(
     bytes: &[u8],
     pdf_name: &str,
+    pdf_file: Option<String>,
     mut on_progress: F,
 ) -> Result<Vec<Page>, String>
 where
@@ -78,11 +80,12 @@ where
         let aspect = (orig_h / orig_w.max(1.0)).clamp(0.4, 2.5);
         let target_height = (target_width * aspect).round();
 
-        let extracted_text = doc
+        let raw_text = doc
             .extract_text(&[page_num])
             .unwrap_or_default()
             .trim()
             .to_string();
+        let extracted_text: String = raw_text.chars().take(6000).collect();
 
         let title = if total == 1 {
             pdf_name.to_string()
@@ -95,6 +98,7 @@ where
         page.height = target_height;
         page.pdf_backing = Some(PdfPageBacking {
             pdf_name: pdf_name.to_string(),
+            pdf_file: pdf_file.clone(),
             page_index: idx,
             original_width: orig_w,
             original_height: orig_h,
@@ -111,7 +115,7 @@ where
 
 #[cfg(test)]
 pub fn import_pdf_bytes(bytes: &[u8], pdf_name: &str) -> Result<Vec<Page>, String> {
-    import_pdf_bytes_with_progress(bytes, pdf_name, |_, _| {})
+    import_pdf_bytes_with_progress(bytes, pdf_name, None, |_, _| {})
 }
 
 pub enum PdfImportUpdate {
@@ -156,17 +160,10 @@ impl PdfImportWorker {
             });
 
             let result = (|| -> Result<Vec<Page>, String> {
-                let meta = std::fs::metadata(&path)
-                    .map_err(|e| format!("Could not stat PDF file: {e}"))?;
-                if meta.len() > MAX_PDF_BYTES as u64 {
-                    return Err(format!(
-                        "PDF exceeds maximum allowed size ({} MB)",
-                        MAX_PDF_BYTES / (1024 * 1024)
-                    ));
-                }
+                let stored_pdf_file = store_pdf_copy(&path)?;
                 let bytes = std::fs::read(&path)
                     .map_err(|e| format!("Could not read PDF file: {e}"))?;
-                import_pdf_bytes_with_progress(&bytes, &title, |cur, tot| {
+                import_pdf_bytes_with_progress(&bytes, &title, Some(stored_pdf_file), |cur, tot| {
                     let _ = tx.send(PdfImportUpdate::Progress {
                         current: cur,
                         total: tot,
@@ -251,7 +248,7 @@ mod tests {
 
         let pdf_bytes = export_notebook_to_pdf(&pages, "Big Book").expect("export 250p book");
         let mut progress_hits = 0usize;
-        let imported = import_pdf_bytes_with_progress(&pdf_bytes, "BigBook", |_, _| {
+        let imported = import_pdf_bytes_with_progress(&pdf_bytes, "BigBook", None, |_, _| {
             progress_hits += 1;
         })
         .expect("import 250p book");

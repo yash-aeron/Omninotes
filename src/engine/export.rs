@@ -4,7 +4,9 @@ use lopdf::content::{Content, Operation};
 use lopdf::{dictionary, Document, Object, Stream};
 
 use crate::engine::ink::{build_stroke_ribbon, stroke_to_svg_path};
+use crate::engine::pdf_render::render_pdf_page_sync;
 use crate::engine::raster::render_page_to_png;
+use crate::engine::storage::resolve_pdf_path;
 use crate::model::{Page, PaperPattern, PenType};
 
 fn rgb_norm(c: [u8; 4]) -> (f32, f32, f32) {
@@ -75,6 +77,52 @@ pub fn export_notebook_to_pdf(pages: &[Page], _title: &str) -> Result<Vec<u8>, S
         ops.push(Operation::new("rg", vec![br.into(), bg.into(), bb.into()]));
         ops.push(Operation::new("re", vec![0.0.into(), 0.0.into(), w.into(), h.into()]));
         ops.push(Operation::new("f", vec![]));
+
+        // Embed rendered PDF backing page if available in managed cache
+        let mut backing_img_id = None;
+        if let Some(ref pdf) = page.pdf_backing {
+            if let Some(ref file) = pdf.pdf_file {
+                if let Some(path) = resolve_pdf_path(file) {
+                    if let Ok((iw, ih, rgba)) = render_pdf_page_sync(&path, pdf.page_index, 1400) {
+                        let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+                        for px in rgba.as_chunks::<4>().0 {
+                            let a = px[3] as f32 / 255.0;
+                            let inv = 1.0 - a;
+                            rgb.push(((px[0] as f32 * a) + 255.0 * inv).round() as u8);
+                            rgb.push(((px[1] as f32 * a) + 255.0 * inv).round() as u8);
+                            rgb.push(((px[2] as f32 * a) + 255.0 * inv).round() as u8);
+                        }
+                        let mut jpg = Vec::new();
+                        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 88);
+                        if enc
+                            .encode(&rgb, iw as u32, ih as u32, image::ExtendedColorType::Rgb8)
+                            .is_ok()
+                        {
+                            let xobj_id = doc.add_object(Stream::new(
+                                dictionary! {
+                                    "Type" => "XObject",
+                                    "Subtype" => "Image",
+                                    "Width" => iw as i64,
+                                    "Height" => ih as i64,
+                                    "ColorSpace" => "DeviceRGB",
+                                    "BitsPerComponent" => 8,
+                                    "Filter" => "DCTDecode",
+                                },
+                                jpg,
+                            ));
+                            backing_img_id = Some(xobj_id);
+                            ops.push(Operation::new("q", vec![]));
+                            ops.push(Operation::new(
+                                "cm",
+                                vec![w.into(), 0.0.into(), 0.0.into(), h.into(), 0.0.into(), 0.0.into()],
+                            ));
+                            ops.push(Operation::new("Do", vec!["Im0".into()]));
+                            ops.push(Operation::new("Q", vec![]));
+                        }
+                    }
+                }
+            }
+        }
 
         // Template lines (PDF origin is bottom-left, so invert Y via h - y)
         let (lr, lg, lb) = rgb_norm(palette.line);
@@ -188,13 +236,26 @@ pub fn export_notebook_to_pdf(pages: &[Page], _title: &str) -> Result<Vec<u8>, S
         let content = Content { operations: ops };
         let encoded = content.encode().map_err(|e| format!("PDF content encode error: {e}"))?;
         let content_id = doc.add_object(Stream::new(dictionary! {}, encoded));
+        let page_res_id = if let Some(img_id) = backing_img_id {
+            doc.add_object(dictionary! {
+                "Font" => dictionary! {
+                    "F1" => font_id,
+                    "F2" => mono_font_id,
+                },
+                "XObject" => dictionary! {
+                    "Im0" => img_id,
+                },
+            })
+        } else {
+            resources_id
+        };
 
         let page_id = doc.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages_id,
             "MediaBox" => vec![0.0.into(), 0.0.into(), w.into(), h.into()],
             "Contents" => content_id,
-            "Resources" => resources_id,
+            "Resources" => page_res_id,
         });
         page_ids.push(page_id);
     }
@@ -437,5 +498,33 @@ mod tests {
         let pdf = export_notebook_to_pdf(&[page], "Science").unwrap();
         let parsed = Document::load_mem(&pdf).unwrap();
         assert_eq!(parsed.get_pages().len(), 1);
+    }
+
+    #[test]
+    fn exports_selected_subset_of_pages_to_valid_pdf() {
+        let mut pages = Vec::new();
+        for idx in 1..=4 {
+            let mut p = Page::new(format!("Page {idx}"), PaperPattern::Blank, PaperTheme::White);
+            p.text_blocks.push(TextBlock {
+                id: format!("t-{idx}"),
+                layer_id: "layer-2".into(),
+                x: 60.0,
+                y: 80.0,
+                width: 240.0,
+                height: 40.0,
+                text: format!("MARKER_PAGE_{idx}"),
+                font_size: 16.0,
+                color: [16, 15, 15, 255],
+            });
+            pages.push(p);
+        }
+        let selected = [pages[0].clone(), pages[2].clone()];
+        let pdf = export_notebook_to_pdf(&selected, "Selection").unwrap();
+        let parsed = Document::load_mem(&pdf).unwrap();
+        assert_eq!(parsed.get_pages().len(), 2);
+        let p1_text = parsed.extract_text(&[1]).unwrap_or_default();
+        let p2_text = parsed.extract_text(&[2]).unwrap_or_default();
+        assert!(p1_text.contains("MARKER_PAGE_1"));
+        assert!(p2_text.contains("MARKER_PAGE_3"));
     }
 }

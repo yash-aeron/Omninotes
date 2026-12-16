@@ -545,6 +545,8 @@ impl CanvasLayer {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PdfPageBacking {
     pub pdf_name: String,
+    #[serde(default)]
+    pub pdf_file: Option<String>,
     pub page_index: usize,
     pub original_width: f32,
     pub original_height: f32,

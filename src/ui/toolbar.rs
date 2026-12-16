@@ -139,26 +139,62 @@ fn header_pill(
     ui.add(btn).on_hover_text(tooltip)
 }
 
-/// Calm, single-row 42px editorial studio header (Bear / Apple Notes restraint).
+/// Unified 2-row editorial header: Document bar + centered Stylus Tool Strip (zero bottom overlay).
 #[allow(clippy::too_many_arguments)]
-pub fn show_top_header(
+pub fn show_editor_header(
     ctx: &egui::Context,
+    ui_theme: UiTheme,
     notebooks: &[Notebook],
     open_tabs: &[String],
     active_nb_id: &str,
     page: &mut Page,
+    style: &mut StrokeStyle,
+    shape_kind: ShapeKind,
+    laser_trail_mode: bool,
+    auto_snap_shapes: bool,
+    scribble_to_erase: bool,
+    read_only_mode: bool,
+    ruler_enabled: bool,
+    zoom_window_open: bool,
+    view_mode: ViewMode,
     can_undo: bool,
     can_redo: bool,
-    read_only_mode: bool,
-    view_mode: ViewMode,
-    ui_theme: UiTheme,
     show_pages: bool,
     show_ai: bool,
-) -> ToolbarAction {
+    quick_colors: &mut [[u8; 4]; 3],
+    quick_sizes: &[f32; 3],
+    custom_elements: &[CustomElement],
+    state: &mut ToolbarUiState,
+) -> (ToolbarAction, bool) {
     let mut action = ToolbarAction::None;
+    let active_group = CapsuleGroup::from_pen(style.pen_type);
+    if active_group != state.last_group {
+        state.last_group = active_group;
+        state.pill_x_spring.set_target(active_group.index() as f32);
+    }
 
-    egui::TopBottomPanel::top("calm_top_header")
-        .exact_height(42.0)
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let mut animating = state.pill_x_spring.step(dt);
+    animating |= state.popover_spring.step(dt);
+    if animating {
+        ctx.request_repaint();
+    }
+
+    let slot_w = 52.0_f32;
+    let slot_gap = 4.0_f32;
+    let tools = [
+        (CapsuleGroup::Pen, ToolIcon::Pen, "Pen", PenType::Fountain),
+        (CapsuleGroup::Highlight, ToolIcon::Highlighter, "Mark", PenType::Highlighter),
+        (CapsuleGroup::Eraser, ToolIcon::Eraser, "Erase", PenType::Eraser),
+        (CapsuleGroup::Lasso, ToolIcon::Lasso, "Lasso", PenType::Lasso),
+        (CapsuleGroup::Insert, ToolIcon::Insert, "Insert", PenType::Shape),
+        (CapsuleGroup::Study, ToolIcon::Study, "Study", PenType::Tape),
+        (CapsuleGroup::Hand, ToolIcon::Hand, "Hand", PenType::Pan),
+    ];
+
+    let mut strip_center_x = ctx.screen_rect().center().x;
+
+    let panel_resp = egui::TopBottomPanel::top("calm_top_header")
         .frame(
             egui::Frame::new()
                 .fill(ctx.style().visuals.panel_fill)
@@ -166,6 +202,7 @@ pub fn show_top_header(
                 .inner_margin(Margin::symmetric(12, 6)),
         )
         .show(ctx, |ui| {
+            // Row 1: Library, Pages, Notebook Tabs, Page Title, + Page, Actions
             ui.horizontal(|ui| {
                 if ui
                     .add(egui::Button::new(RichText::new("< Library").size(12.5)).frame(false))
@@ -202,10 +239,16 @@ pub fn show_top_header(
                                 .inner_margin(Margin::symmetric(7, 2))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
+                                        let tab_label = if nb.title.chars().count() > 14 {
+                                            let short: String = nb.title.chars().take(13).collect();
+                                            format!("{short}…")
+                                        } else {
+                                            nb.title.clone()
+                                        };
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    RichText::new(&nb.title).size(12.0).color(text_col),
+                                                    RichText::new(tab_label).size(12.0).color(text_col),
                                                 )
                                                 .frame(false),
                                             )
@@ -235,12 +278,14 @@ pub fn show_top_header(
                 let title_resp = ui.add(
                     egui::TextEdit::singleline(&mut page.title)
                         .frame(false)
-                        .desired_width(160.0)
+                        .desired_width(140.0)
                         .hint_text("Untitled Note"),
                 );
                 if title_resp.changed() {
                     page.touch();
                 }
+
+                ui.separator();
 
                 if ui
                     .add(egui::Button::new(RichText::new("+ Page").size(12.5)).frame(false))
@@ -433,271 +478,188 @@ pub fn show_top_header(
                     }
                 });
             });
-        });
 
-    action
-}
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(2.0);
 
-/// Floating Apple-Freeform / Figma-style bottom tool capsule with spring-animated pill & popovers.
-#[allow(clippy::too_many_arguments)]
-pub fn show_floating_tool_capsule(
-    ctx: &egui::Context,
-    ui_theme: UiTheme,
-    canvas_rect: Rect,
-    zoom_window_open: bool,
-    page: &Page,
-    style: &mut StrokeStyle,
-    shape_kind: ShapeKind,
-    laser_trail_mode: bool,
-    auto_snap_shapes: bool,
-    scribble_to_erase: bool,
-    read_only_mode: bool,
-    ruler_enabled: bool,
-    quick_colors: &mut [[u8; 4]; 3],
-    quick_sizes: &[f32; 3],
-    custom_elements: &[CustomElement],
-    state: &mut ToolbarUiState,
-) -> (ToolbarAction, bool) {
-    let mut action = ToolbarAction::None;
+            // Row 2: Centered Stylus Tool Dock inside the header (no canvas overlap)
+            ui.horizontal(|ui| {
+                let tools_total_w =
+                    tools.len() as f32 * slot_w + (tools.len() - 1) as f32 * slot_gap;
+                let dock_content_w = tools_total_w + 114.0;
+                let pad_left = ((ui.available_width() - dock_content_w) * 0.5).max(0.0);
+                if pad_left > 0.0 {
+                    ui.add_space(pad_left);
+                }
 
-    let active_group = CapsuleGroup::from_pen(style.pen_type);
-    if active_group != state.last_group {
-        state.last_group = active_group;
-        state.pill_x_spring.set_target(active_group.index() as f32);
-    }
+                let (strip_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(tools_total_w, 38.0), Sense::hover());
+                strip_center_x = strip_rect.center().x + 48.0;
 
-    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
-    let mut animating = state.pill_x_spring.step(dt);
-    animating |= state.popover_spring.step(dt);
-    if animating {
-        ctx.request_repaint();
-    }
+                // Tactile terracotta-tinted sliding pill + thin archival ink underline
+                let accent = accent_for(ui_theme);
+                let pill_x = strip_rect.left() + state.pill_x_spring.value * (slot_w + slot_gap);
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(pill_x, strip_rect.top()),
+                    Vec2::new(slot_w, 38.0),
+                );
+                ui.painter().rect_filled(
+                    pill_rect,
+                    CornerRadius::same(8),
+                    accent_soft_for(ui_theme),
+                );
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(pill_rect.left() + 10.0, pill_rect.bottom() - 1.5),
+                        Pos2::new(pill_rect.right() - 10.0, pill_rect.bottom() - 1.5),
+                    ],
+                    Stroke::new(2.0_f32, accent),
+                );
 
-    let (cap_bg, cap_border) = capsule_colors(ui_theme);
-    let bottom_lift = if zoom_window_open { 226.0 } else { 18.0 };
-
-    let slot_w = 50.0_f32;
-    let slot_gap = 4.0_f32;
-    let tools = [
-        (CapsuleGroup::Pen, ToolIcon::Pen, "Pen", PenType::Fountain),
-        (CapsuleGroup::Highlight, ToolIcon::Highlighter, "Mark", PenType::Highlighter),
-        (CapsuleGroup::Eraser, ToolIcon::Eraser, "Erase", PenType::Eraser),
-        (CapsuleGroup::Lasso, ToolIcon::Lasso, "Lasso", PenType::Lasso),
-        (CapsuleGroup::Insert, ToolIcon::Insert, "Insert", PenType::Shape),
-        (CapsuleGroup::Study, ToolIcon::Study, "Study", PenType::Tape),
-        (CapsuleGroup::Hand, ToolIcon::Hand, "Hand", PenType::Pan),
-    ];
-
-    let capsule_center_x = canvas_rect.center().x;
-    let capsule_y = (canvas_rect.bottom() - bottom_lift - 54.0).max(canvas_rect.top() + 12.0);
-    let capsule_w = 500.0_f32;
-    let capsule_pos = Pos2::new(capsule_center_x - capsule_w * 0.5, capsule_y);
-
-    let mut pointer_over_capsule = false;
-
-    let cap_area = egui::Area::new(egui::Id::new("floating_tool_capsule"))
-        .fixed_pos(capsule_pos)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(cap_bg)
-                .stroke(Stroke::new(1.0_f32, cap_border))
-                .corner_radius(CornerRadius::same(16))
-                .shadow(egui::Shadow {
-                    offset: [0, 4],
-                    blur: 14,
-                    spread: 0,
-                    color: Color32::from_black_alpha(38),
-                })
-                .inner_margin(Margin::symmetric(12, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let tools_total_w = tools.len() as f32 * slot_w
-                            + (tools.len() - 1) as f32 * slot_gap;
-                        let (strip_rect, _) = ui.allocate_exact_size(
-                            Vec2::new(tools_total_w, 40.0),
-                            Sense::hover(),
-                        );
-
-                        // Tactile terracotta-tinted sliding pill + thin archival ink underline
-                        let accent = accent_for(ui_theme);
-                        let pill_x = strip_rect.left()
-                            + state.pill_x_spring.value * (slot_w + slot_gap);
-                        let pill_rect = Rect::from_min_size(
-                            Pos2::new(pill_x, strip_rect.top()),
-                            Vec2::new(slot_w, 40.0),
-                        );
+                for (idx, (group, icon, label, default_pen)) in tools.iter().enumerate() {
+                    let r = Rect::from_min_size(
+                        Pos2::new(
+                            strip_rect.left() + idx as f32 * (slot_w + slot_gap),
+                            strip_rect.top(),
+                        ),
+                        Vec2::new(slot_w, 38.0),
+                    );
+                    let resp = ui.interact(r, egui::Id::new(("hdr_tool", idx)), Sense::click());
+                    let is_active = active_group == *group;
+                    if resp.hovered() && !is_active {
                         ui.painter().rect_filled(
-                            pill_rect,
-                            CornerRadius::same(10),
-                            accent_soft_for(ui_theme),
+                            r,
+                            CornerRadius::same(8),
+                            Color32::from_rgba_unmultiplied(150, 145, 135, 32),
                         );
-                        ui.painter().line_segment(
-                            [
-                                Pos2::new(pill_rect.left() + 12.0, pill_rect.bottom() - 2.0),
-                                Pos2::new(pill_rect.right() - 12.0, pill_rect.bottom() - 2.0),
-                            ],
-                            Stroke::new(2.0_f32, accent),
-                        );
+                    }
+                    let fg = if is_active {
+                        accent
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    draw_tool_icon(ui.painter(), Pos2::new(r.center().x, r.top() + 12.5), *icon, fg);
+                    ui.painter().text(
+                        Pos2::new(r.center().x, r.bottom() - 9.5),
+                        egui::Align2::CENTER_CENTER,
+                        *label,
+                        egui::FontId::proportional(9.5),
+                        fg,
+                    );
 
-                        for (idx, (group, icon, label, default_pen)) in tools.iter().enumerate() {
-                            let r = Rect::from_min_size(
-                                Pos2::new(
-                                    strip_rect.left() + idx as f32 * (slot_w + slot_gap),
-                                    strip_rect.top(),
-                                ),
-                                Vec2::new(slot_w, 40.0),
-                            );
-                            let resp = ui.interact(
-                                r,
-                                egui::Id::new(("cap_tool", idx)),
-                                Sense::click(),
-                            );
-                            let is_active = active_group == *group;
-                            if resp.hovered() && !is_active {
-                                ui.painter().rect_filled(
-                                    r,
-                                    CornerRadius::same(10),
-                                    Color32::from_rgba_unmultiplied(150, 145, 135, 32),
-                                );
-                            }
-                            let fg = if is_active {
-                                accent
-                            } else {
-                                ui.visuals().text_color()
-                            };
-                            draw_tool_icon(
-                                ui.painter(),
-                                Pos2::new(r.center().x, r.top() + 14.0),
-                                *icon,
-                                fg,
-                            );
-                            ui.painter().text(
-                                Pos2::new(r.center().x, r.bottom() - 8.0),
-                                egui::Align2::CENTER_CENTER,
-                                *label,
-                                egui::FontId::proportional(9.5),
-                                fg,
-                            );
-
-                            if resp.clicked() {
-                                if is_active || matches!(group, CapsuleGroup::Insert | CapsuleGroup::Study) {
-                                    if state.open_popover == Some(*group) {
-                                        state.close_popover();
-                                    } else {
-                                        state.open_popover = Some(*group);
-                                        state.popover_spring.set_target(1.0);
-                                    }
-                                } else {
-                                    state.close_popover();
-                                }
-                                if !is_active {
-                                    let target_pen = match group {
-                                        CapsuleGroup::Pen => {
-                                            if matches!(
-                                                style.pen_type,
-                                                PenType::Ballpoint
-                                                    | PenType::Fountain
-                                                    | PenType::Calligraphy
-                                                    | PenType::Brush
-                                            ) {
-                                                style.pen_type
-                                            } else {
-                                                *default_pen
-                                            }
-                                        }
-                                        _ => *default_pen,
-                                    };
-                                    action = ToolbarAction::SelectTool(target_pen);
-                                }
-                            }
-                        }
-
-                        ui.separator();
-
-                        // 3 Favorite Quick Ink Dots + Current Size Preview
-                        for (slot_i, fav) in quick_colors.iter_mut().enumerate() {
-                            let col = to_color32(*fav);
-                            let selected = style.color == *fav;
-                            let (dot_r, resp) =
-                                ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                            ui.painter().circle_filled(dot_r.center(), 7.5, col);
-                            ui.painter().circle_stroke(
-                                dot_r.center(),
-                                7.5,
-                                Stroke::new(0.8_f32, Color32::from_gray(145)),
-                            );
-                            if selected {
-                                ui.painter().circle_stroke(
-                                    dot_r.center(),
-                                    9.5,
-                                    Stroke::new(2.0_f32, ACCENT),
-                                );
-                            }
-                            let resp = resp.on_hover_text(format!(
-                                "Ink Slot {} (Left-click: use, Right-click: save current color)",
-                                slot_i + 1
-                            ));
-                            if resp.clicked() {
-                                style.color = *fav;
-                            }
-                            if resp.secondary_clicked() {
-                                *fav = style.color;
-                            }
-                        }
-
-                        // Live width indicator dot (click to open Pen popover)
-                        let (sz_r, sz_resp) =
-                            ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                        let preview_rad = (style.size * 0.45).clamp(2.5, 9.5);
-                        ui.painter().circle_filled(
-                            sz_r.center(),
-                            preview_rad,
-                            to_color32(style.color),
-                        );
-                        ui.painter().circle_stroke(
-                            sz_r.center(),
-                            preview_rad,
-                            Stroke::new(0.8_f32, Color32::from_gray(145)),
-                        );
-                        if sz_resp
-                            .on_hover_text("Click to adjust stroke width & color")
-                            .clicked()
-                        {
-                            if state.open_popover == Some(CapsuleGroup::Pen) {
+                    if resp.clicked() {
+                        if is_active || matches!(group, CapsuleGroup::Insert | CapsuleGroup::Study) {
+                            if state.open_popover == Some(*group) {
                                 state.close_popover();
                             } else {
-                                state.open_popover = Some(CapsuleGroup::Pen);
+                                state.open_popover = Some(*group);
                                 state.popover_spring.set_target(1.0);
                             }
+                        } else {
+                            state.close_popover();
                         }
-                    });
-                });
+                        if !is_active {
+                            let target_pen = match group {
+                                CapsuleGroup::Pen => {
+                                    if matches!(
+                                        style.pen_type,
+                                        PenType::Ballpoint
+                                            | PenType::Fountain
+                                            | PenType::Calligraphy
+                                            | PenType::Brush
+                                    ) {
+                                        style.pen_type
+                                    } else {
+                                        *default_pen
+                                    }
+                                }
+                                _ => *default_pen,
+                            };
+                            action = ToolbarAction::SelectTool(target_pen);
+                        }
+                    }
+                }
+
+                ui.separator();
+
+                // 3 Favorite Quick Ink Dots + Live Stroke Size Preview
+                for (slot_i, fav) in quick_colors.iter_mut().enumerate() {
+                    let col = to_color32(*fav);
+                    let selected = style.color == *fav;
+                    let (dot_r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                    ui.painter().circle_filled(dot_r.center(), 7.5, col);
+                    ui.painter().circle_stroke(
+                        dot_r.center(),
+                        7.5,
+                        Stroke::new(0.8_f32, Color32::from_gray(145)),
+                    );
+                    if selected {
+                        ui.painter().circle_stroke(
+                            dot_r.center(),
+                            9.5,
+                            Stroke::new(2.0_f32, ACCENT),
+                        );
+                    }
+                    let resp = resp.on_hover_text(format!(
+                        "Ink Slot {} (Left-click: use, Right-click: save current color)",
+                        slot_i + 1
+                    ));
+                    if resp.clicked() {
+                        style.color = *fav;
+                    }
+                    if resp.secondary_clicked() {
+                        *fav = style.color;
+                    }
+                }
+
+                let (sz_r, sz_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                let preview_rad = (style.size * 0.45).clamp(2.5, 9.5);
+                ui.painter()
+                    .circle_filled(sz_r.center(), preview_rad, to_color32(style.color));
+                ui.painter().circle_stroke(
+                    sz_r.center(),
+                    preview_rad,
+                    Stroke::new(0.8_f32, Color32::from_gray(145)),
+                );
+                if sz_resp
+                    .on_hover_text("Click to adjust stroke width & color")
+                    .clicked()
+                {
+                    if state.open_popover == Some(CapsuleGroup::Pen) {
+                        state.close_popover();
+                    } else {
+                        state.open_popover = Some(CapsuleGroup::Pen);
+                        state.popover_spring.set_target(1.0);
+                    }
+                }
+            });
         });
 
-    if cap_area.response.hovered() {
-        pointer_over_capsule = true;
-    }
+    let header_bottom = panel_resp.response.rect.bottom();
+    let (cap_bg, cap_border) = capsule_colors(ui_theme);
+    let mut pointer_over_popover = false;
 
-    // Animated Contextual Popover right above the Floating Capsule
+    // Animated Contextual Popover anchored cleanly DOWNWARD right below Row 2
     if let Some(group) = state.open_popover {
         let t = ease_out_cubic(state.popover_spring.value.clamp(0.0, 1.0));
         if t > 0.02 {
-            let slide_y = (1.0 - t) * 14.0;
+            let slide_y = (1.0 - t) * 10.0;
             let pop_w = 376.0_f32;
+            let screen = ctx.screen_rect();
             let pop_anchor = Pos2::new(
-                (capsule_center_x - pop_w * 0.5).clamp(canvas_rect.left() + 12.0, canvas_rect.right() - pop_w - 12.0),
-                capsule_y - 10.0 + slide_y,
+                (strip_center_x - pop_w * 0.5).clamp(screen.left() + 12.0, screen.right() - pop_w - 12.0),
+                header_bottom + 6.0 - slide_y,
             );
             let pop_area = egui::Area::new(egui::Id::new("capsule_contextual_popover"))
-                .pivot(egui::Align2::LEFT_BOTTOM)
+                .pivot(egui::Align2::LEFT_TOP)
                 .fixed_pos(pop_anchor)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::new()
                         .fill(cap_bg)
                         .stroke(Stroke::new(1.0_f32, cap_border))
-                        .corner_radius(CornerRadius::same(14))
+                        .corner_radius(CornerRadius::same(12))
                         .shadow(egui::Shadow {
                             offset: [0, 8],
                             blur: 22,
@@ -982,10 +944,10 @@ pub fn show_floating_tool_capsule(
                         });
                 });
             if pop_area.response.hovered() {
-                pointer_over_capsule = true;
+                pointer_over_popover = true;
             }
         }
     }
 
-    (action, pointer_over_capsule)
+    (action, pointer_over_popover)
 }

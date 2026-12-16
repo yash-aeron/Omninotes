@@ -4,6 +4,7 @@ pub mod lasso;
 pub mod mcp;
 pub mod ollama;
 pub mod pdf;
+pub mod pdf_render;
 pub mod raster;
 pub mod security;
 pub mod shapes;

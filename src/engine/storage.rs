@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use uuid::Uuid;
 
+use crate::engine::security::{sanitize_filename, MAX_PDF_BYTES};
 use crate::model::WorkspaceData;
 
 pub fn app_data_dir() -> PathBuf {
@@ -26,6 +27,50 @@ pub fn workspace_file_path() -> PathBuf {
 
 pub fn mcp_servers_file_path() -> PathBuf {
     app_data_dir().join("mcp_servers.json")
+}
+
+pub fn pdf_storage_dir() -> PathBuf {
+    app_data_dir().join("pdfs")
+}
+
+/// Persist an imported PDF into Omninotes's managed `pdfs/` directory with a sanitized unique name.
+pub fn store_pdf_copy(src: &Path) -> Result<String, String> {
+    let meta = fs::metadata(src).map_err(|e| format!("Could not stat PDF file: {e}"))?;
+    if meta.len() > MAX_PDF_BYTES as u64 {
+        return Err(format!(
+            "PDF exceeds maximum allowed size ({} MB)",
+            MAX_PDF_BYTES / (1024 * 1024)
+        ));
+    }
+    let dir = pdf_storage_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed creating PDF cache dir: {e}"))?;
+
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document");
+    let clean = sanitize_filename(stem);
+    let stored_name = format!("{}_{}.pdf", Uuid::new_v4().simple(), clean);
+    let dst = dir.join(&stored_name);
+    fs::copy(src, &dst).map_err(|e| format!("Failed copying PDF into workspace cache: {e}"))?;
+    Ok(stored_name)
+}
+
+/// Safely resolve a stored PDF filename inside `pdf_storage_dir()` (rejects traversal/separators).
+pub fn resolve_pdf_path(pdf_file: &str) -> Option<PathBuf> {
+    if pdf_file.is_empty()
+        || pdf_file.contains('/')
+        || pdf_file.contains('\\')
+        || pdf_file.contains("..")
+    {
+        return None;
+    }
+    let path = pdf_storage_dir().join(pdf_file);
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 fn backup_path(path: &Path) -> PathBuf {

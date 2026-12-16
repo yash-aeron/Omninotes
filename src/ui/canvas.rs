@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontId, Key, Pos2, Rect, Sense, Shape,
-    Stroke as EguiStroke, TextureHandle, Vec2,
+    Stroke as EguiStroke, TextureHandle, TextureOptions, Vec2,
 };
 use uuid::Uuid;
 
@@ -16,6 +16,7 @@ use crate::engine::lasso::{
     adjust_stroke_width, duplicate_strokes, normalize_strokes_for_element, recolor_strokes,
     scale_strokes, select_strokes_in_lasso, strokes_bounding_box, translate_strokes,
 };
+use crate::engine::pdf_render::{PdfRenderWorker, RenderedPdfPage};
 use crate::engine::shapes::{generate_shape_points, is_scribble_erase, recognize_shape};
 use crate::history::{PageContentState, PageHistory};
 use crate::model::{
@@ -63,6 +64,10 @@ pub struct CanvasUiState {
 
     pub stroke_cache: HashMap<String, (usize, StrokeRibbon)>,
     pub image_textures: HashMap<String, TextureHandle>,
+    pub pdf_textures: HashMap<(String, usize), TextureHandle>,
+    pub pdf_texture_order: VecDeque<(String, usize)>,
+    pub pdf_thumbs: HashMap<(String, usize), TextureHandle>,
+    pub pdf_thumb_order: VecDeque<(String, usize)>,
     pub last_page_id: String,
     pub last_pointer_info: String,
 }
@@ -100,6 +105,10 @@ impl Default for CanvasUiState {
             zoom_box_points: Vec::new(),
             stroke_cache: HashMap::new(),
             image_textures: HashMap::new(),
+            pdf_textures: HashMap::new(),
+            pdf_texture_order: VecDeque::new(),
+            pdf_thumbs: HashMap::new(),
+            pdf_thumb_order: VecDeque::new(),
             last_page_id: String::new(),
             last_pointer_info: "Ready".to_string(),
         }
@@ -114,6 +123,34 @@ impl CanvasUiState {
 
     pub fn invalidate_stroke_cache(&mut self) {
         self.stroke_cache.clear();
+    }
+
+    pub fn insert_rendered_pdf_page(&mut self, ctx: &egui::Context, rendered: RenderedPdfPage) {
+        if rendered.width == 0 || rendered.height == 0 || rendered.rgba.is_empty() {
+            return;
+        }
+        let img = ColorImage::from_rgba_unmultiplied([rendered.width, rendered.height], &rendered.rgba);
+        let tex_name = format!(
+            "pdf_{}_{}_{}",
+            rendered.key.pdf_file, rendered.key.page_index, rendered.key.width_px
+        );
+        let handle = ctx.load_texture(tex_name, img, TextureOptions::LINEAR);
+        let cache_key = (rendered.key.pdf_file, rendered.key.page_index);
+
+        let (map, order, cap) = if rendered.key.width_px <= 260 {
+            (&mut self.pdf_thumbs, &mut self.pdf_thumb_order, 48usize)
+        } else {
+            (&mut self.pdf_textures, &mut self.pdf_texture_order, 16usize)
+        };
+
+        if !map.contains_key(&cache_key) && order.len() >= cap {
+            if let Some(evicted) = order.pop_front() {
+                map.remove(&evicted);
+            }
+        }
+        order.retain(|k| k != &cache_key);
+        order.push_back(cache_key.clone());
+        map.insert(cache_key, handle);
     }
 }
 
@@ -225,6 +262,7 @@ pub fn show_stylus_canvas(
     time_lapse_progress: Option<f32>,
     history: &mut PageHistory,
     state: &mut CanvasUiState,
+    pdf_renderer: &mut PdfRenderWorker,
 ) -> CanvasEvent {
     let mut event = CanvasEvent::None;
 
@@ -320,28 +358,62 @@ pub fn show_stylus_canvas(
     );
 
     if let Some(ref pdf) = page.pdf_backing {
-        let banner_rect = Rect::from_min_size(
-            page_rect.min + Vec2::new(12.0 * state.zoom, 10.0 * state.zoom),
-            Vec2::new((page_rect.width() - 24.0 * state.zoom).max(80.0), 26.0 * state.zoom),
-        );
-        painter.rect_filled(
-            banner_rect,
-            CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(37, 99, 235, 32),
-        );
-        painter.text(
-            banner_rect.left_center() + Vec2::new(10.0, 0.0),
-            Align2::LEFT_CENTER,
-            format!(
-                "PDF: {} (Page {})  •  {:.0}x{:.0} pt",
-                pdf.pdf_name,
-                pdf.page_index + 1,
-                pdf.original_width,
-                pdf.original_height
-            ),
-            FontId::proportional((11.5 * state.zoom).clamp(8.5, 14.0)),
-            Color32::from_rgb(59, 130, 246),
-        );
+        if let Some(ref file) = pdf.pdf_file {
+            let key = (file.clone(), pdf.page_index);
+            if let Some(tex) = state.pdf_textures.get(&key) {
+                painter.image(
+                    tex.id(),
+                    page_rect,
+                    Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                pdf_renderer.request_page(file.clone(), pdf.page_index, 1400);
+                let chip_rect = Rect::from_center_size(
+                    page_rect.center(),
+                    Vec2::new(210.0, 34.0),
+                );
+                painter.rect_filled(
+                    chip_rect,
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(40, 39, 38, 190),
+                );
+                painter.text(
+                    chip_rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("Rendering PDF page {}...", pdf.page_index + 1),
+                    FontId::proportional(12.5),
+                    Color32::from_rgb(245, 240, 232),
+                );
+            }
+        } else {
+            // Legacy imported PDF without cached file backing: display extracted text fallback
+            painter.text(
+                page_rect.min + Vec2::new(18.0 * state.zoom, 16.0 * state.zoom),
+                Align2::LEFT_TOP,
+                format!(
+                    "{} (Page {}) — Re-import PDF to render full PDF pages",
+                    pdf.pdf_name,
+                    pdf.page_index + 1
+                ),
+                FontId::proportional((11.5 * state.zoom).clamp(9.0, 14.0)),
+                Color32::from_rgb(157, 67, 16),
+            );
+            if !pdf.extracted_text.is_empty() {
+                let wrap_w = (page_rect.width() - 48.0 * state.zoom).max(120.0);
+                let galley = painter.layout(
+                    pdf.extracted_text.chars().take(1800).collect(),
+                    FontId::proportional((12.0 * state.zoom).clamp(9.5, 16.0)),
+                    Color32::from_rgb(40, 39, 38),
+                    wrap_w,
+                );
+                painter.galley(
+                    page_rect.min + Vec2::new(24.0 * state.zoom, 42.0 * state.zoom),
+                    galley,
+                    Color32::from_rgb(40, 39, 38),
+                );
+            }
+        }
     }
 
     let visible_layers: HashMap<String, f32> = page
