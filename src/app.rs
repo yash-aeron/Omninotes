@@ -27,9 +27,9 @@ use crate::engine::security::{
 use crate::engine::storage::{load_workspace, resolve_pdf_path, save_workspace, store_pdf_copy};
 use crate::history::{PageContentState, PageHistory};
 use crate::model::{
-    now_ms, CustomElement, ImageElement, Notebook, Page, PageGroup, PageSnapshot, PaperPattern,
-    PaperTheme, PenType, Section, ShapeKind, StickerElement, StickerKind, StrokeStyle, TextBlock,
-    UiTheme, ViewMode, WorkspaceData,
+    now_ms, CodeBlock, CustomElement, ImageElement, Notebook, Page, PageGroup, PageSnapshot,
+    PaperPattern, PaperTheme, PenType, Section, ShapeKind, StickerElement, StickerKind,
+    StrokeStyle, TextBlock, UiTheme, ViewMode, WorkspaceData,
 };
 use crate::ui::ai_panel::{show_ai_panel, AiPanelAction, AiPanelState};
 use crate::ui::canvas::{show_stylus_canvas, CanvasEvent, CanvasUiState};
@@ -987,6 +987,33 @@ impl OmninotesApp {
         self.set_toast(format!("Added {}", kind.label()));
     }
 
+    fn add_code_block_to_page(&mut self) {
+        let before = PageContentState::capture(self.active_page());
+        let page = self.active_page_mut();
+        let offset = (page.code_blocks.len() as f32 % 4.0) * 28.0;
+        let width = 300.0_f32;
+        let height = 130.0_f32;
+        let max_x = (page.width - width - 8.0).max(8.0);
+        let max_y = (page.height - height - 8.0).max(8.0);
+        let cid = Uuid::new_v4().to_string();
+        page.code_blocks.push(CodeBlock {
+            id: cid.clone(),
+            layer_id: page.active_layer_id.clone(),
+            x: (120.0 + offset).clamp(8.0, max_x),
+            y: (140.0 + offset).clamp(8.0, max_y),
+            width,
+            height,
+            language: "rust".to_string(),
+            code: "fn main() {\n    println!(\"Omninotes\");\n}".to_string(),
+        });
+        page.touch();
+        let pid = page.id.clone();
+        self.canvas_state.pending_focus_code_id = Some(cid);
+        self.history.push(&pid, before);
+        self.mark_dirty();
+        self.set_toast("Inserted Code Block");
+    }
+
     fn stamp_custom_element(&mut self, element_id: &str) {
         let Some(el) = self
             .workspace
@@ -1448,6 +1475,7 @@ impl OmninotesApp {
             ToolbarAction::ToggleFocusMode => {
                 self.is_focus_mode = !self.is_focus_mode;
             }
+            ToolbarAction::AddCodeBlock => self.add_code_block_to_page(),
         }
     }
 

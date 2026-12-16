@@ -105,6 +105,7 @@ pub enum ToolbarAction {
     ToggleAiSplit,
     OpenCommandPalette,
     ToggleFocusMode,
+    AddCodeBlock,
 }
 
 fn icon_btn(
@@ -608,7 +609,7 @@ pub fn show_editor_header(
                     ui.add(
                         egui::TextEdit::singleline(&mut page.title)
                             .frame(false)
-                            .desired_width(136.0)
+                            .desired_width(220.0)
                             .hint_text("Untitled Page"),
                     );
                 });
@@ -1187,13 +1188,13 @@ pub fn show_editor_header(
                         if tool_menu_row(
                             ui,
                             ToolIcon::Code,
-                            "Code Block (click page)",
-                            style.pen_type == PenType::Code,
+                            "Insert Code Block",
+                            false,
                             ui_theme,
                         )
                         .clicked()
                         {
-                            action = ToolbarAction::SelectTool(PenType::Code);
+                            action = ToolbarAction::AddCodeBlock;
                             state.show_tools_popover = false;
                         }
                         if tool_menu_row(

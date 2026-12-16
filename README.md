@@ -2,7 +2,7 @@
 
 Omninotes is a native Windows desktop note-taking, PDF annotation, and local AI workspace written in Pure Rust using `eframe`/`egui`, `tiny-skia`, `lopdf`, and Windows `Windows.Data.Pdf`. It compiles to a single standalone executable (`~12.8 MB`) with no Electron, Node.js, or WebView runtime overhead.
 
-**Latest Release:** [Omninotes v2.3.0](https://github.com/yash-aeron/Omninotes/releases/latest) | **License:** [MIT](LICENSE) | **Platform:** Windows 10/11 (x64)
+**Latest Release:** [Omninotes v2.4.0](https://github.com/yash-aeron/Omninotes/releases/latest) | **License:** [MIT](LICENSE) | **Platform:** Windows 10/11 (x64)
 
 ![Omninotes clutter-free editor with Goodnotes-style illustrated tool icons and Pen sub-toolbar](docs/screenshots/editor-light-pdf.png)
 
@@ -11,18 +11,18 @@ Omninotes is a native Windows desktop note-taking, PDF annotation, and local AI 
 <table>
   <tr>
     <td width="50%">
-      <strong>Notebook shelf with custom editorial logo</strong><br />
-      <img src="docs/screenshots/library.png" alt="Omninotes library shelf with custom squircle fountain-pen logo" />
+      <strong>Notebook shelf with custom O/N pencil logo</strong><br />
+      <img src="docs/screenshots/library.png" alt="Omninotes library shelf with custom O/N pencil squircle logo" />
     </td>
     <td width="50%">
-      <strong>Ink Dark theme and PDF annotation</strong><br />
-      <img src="docs/screenshots/editor-dark-annotated.png" alt="Ink Dark theme showing highlighter and snapped pen line over PDF" />
+      <strong>Precision Zoom 2.4x, Straightedge Ruler &amp; Code Block over PDF</strong><br />
+      <img src="docs/screenshots/editor-dark-annotated.png" alt="Precision Zoom Writing Box rendering 2.4x magnified PDF graph behind ink alongside Ruler and Code Block" />
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <strong>Visual Stickers &amp; Elements grid picker</strong><br />
-      <img src="docs/screenshots/pen-popover-and-select.png" alt="Goodnotes-style 3-column visual Stickers and Elements grid popover" />
+      <strong>Unified Lasso selection across text, sticky notes &amp; ink</strong><br />
+      <img src="docs/screenshots/pen-popover-and-select.png" alt="Unified Lasso selection box with corner resize handles and floating action bar around text, sticky note, and ink" />
     </td>
     <td width="50%">
       <strong>Local AI assistant powered by llama.cpp &amp; Nanbeige 4.3</strong><br />
@@ -99,14 +99,14 @@ src/
 
 Prebuilt Windows x64 binaries and checksums are available on the [Releases page](https://github.com/yash-aeron/Omninotes/releases/latest):
 
-- `Omninotes-2.3.0-windows-x64.zip` (portable archive containing `Omninotes.exe`, `README.md`, and `LICENSE`)
-- `Omninotes-2.3.0-windows-x64.exe` (standalone executable)
+- `Omninotes-2.4.0-windows-x64.zip` (portable archive containing `Omninotes.exe`, `README.md`, and `LICENSE`)
+- `Omninotes-2.4.0-windows-x64.exe` (standalone executable)
 - `SHA256SUMS.txt` (SHA-256 verification file)
 
 Verify a downloaded file in PowerShell before running:
 
 ```powershell
-Get-FileHash .\Omninotes-2.3.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Omninotes-2.4.0-windows-x64.zip -Algorithm SHA256
 ```
 
 ## Build from source

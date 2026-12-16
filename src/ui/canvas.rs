@@ -29,6 +29,12 @@ use crate::model::{
 use crate::ui::templates::paint_paper_template;
 use crate::ui::theme::{to_color32, ACCENT, DANGER, SUCCESS, WARN};
 
+pub const ZOOM_BOX_MAG: f32 = 2.4;
+
+pub fn zoom_box_region_size(mag_w: f32, mag_h: f32) -> Vec2 {
+    Vec2::new((mag_w / ZOOM_BOX_MAG).max(80.0), (mag_h / ZOOM_BOX_MAG).max(40.0))
+}
+
 pub struct CanvasUiState {
     pub zoom: f32,
     pub pan: Vec2,
@@ -57,6 +63,7 @@ pub struct CanvasUiState {
     pub lasso_resize_snapshot: Option<PageContentState>,
     pub tb_measured_heights: HashMap<String, f32>,
     pub pending_focus_text_id: Option<String>,
+    pub pending_focus_code_id: Option<String>,
     pub show_pdf_text: bool,
 
     // GoodNotes 6 Laser Pointer
@@ -120,6 +127,7 @@ impl Default for CanvasUiState {
             lasso_resize_snapshot: None,
             tb_measured_heights: HashMap::new(),
             pending_focus_text_id: None,
+            pending_focus_code_id: None,
             show_pdf_text: false,
             laser_trail_mode: true,
             laser_points: Vec::new(),
@@ -518,6 +526,9 @@ pub fn show_stylus_canvas(
         false,
     );
 
+    let mut canvas_overlay_rects: Vec<Rect> = Vec::new();
+    let mut pdf_tex_local: Option<(egui::TextureId, Rect)> = None;
+
     if let Some(ref pdf) = page.pdf_backing {
         if let Some(ref file) = pdf.pdf_file {
             let key = (file.clone(), pdf.page_index);
@@ -537,6 +548,19 @@ pub fn show_stylus_canvas(
                 } else {
                     page_rect
                 };
+                pdf_tex_local = Some((
+                    tex.id(),
+                    Rect::from_min_max(
+                        Pos2::new(
+                            (img_rect.left() - page_origin.x) / state.zoom,
+                            (img_rect.top() - page_origin.y) / state.zoom,
+                        ),
+                        Pos2::new(
+                            (img_rect.right() - page_origin.x) / state.zoom,
+                            (img_rect.bottom() - page_origin.y) / state.zoom,
+                        ),
+                    ),
+                ));
                 painter.image(
                     tex.id(),
                     img_rect,
@@ -861,8 +885,9 @@ pub fn show_stylus_canvas(
             page_origin.y + st.y * state.zoom,
         );
         let (bg, fg) = sticker_colors(st.kind);
-        egui::Area::new(egui::Id::new(("sticker_area", &st.id)))
+        let st_area = egui::Area::new(egui::Id::new(("sticker_area", &st.id)))
             .fixed_pos(pos)
+            .order(egui::Order::Middle)
             .show(ctx, |ui| {
                 let w = (st.width * state.zoom).max(48.0);
                 egui::Frame::new()
@@ -930,6 +955,7 @@ pub fn show_stylus_canvas(
                         }
                     });
             });
+        canvas_overlay_rects.push(st_area.response.rect);
     }
     if let Some(id) = sticker_delete {
         let before = PageContentState::capture(page);
@@ -1009,7 +1035,7 @@ pub fn show_stylus_canvas(
                 sel_rect.left().max(canvas_rect.left() + 8.0),
                 (sel_rect.top() - 40.0).max(canvas_rect.top() + 8.0),
             );
-            egui::Area::new(egui::Id::new("lasso_floating_actions"))
+            let lasso_bar = egui::Area::new(egui::Id::new("lasso_floating_actions"))
                 .fixed_pos(bar_pos)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
@@ -1083,6 +1109,7 @@ pub fn show_stylus_canvas(
                             });
                         });
                 });
+            canvas_overlay_rects.push(lasso_bar.response.rect);
         }
     }
 
@@ -1099,6 +1126,7 @@ pub fn show_stylus_canvas(
         let tb_id_key = tb.id.clone();
         let tb_area_resp = egui::Area::new(egui::Id::new(("tb_area", &tb.id)))
             .fixed_pos(pos)
+            .order(egui::Order::Middle)
             .show(ctx, |ui| {
                 let block_w = (tb.width * state.zoom).max(120.0);
                 egui::Frame::new()
@@ -1146,6 +1174,7 @@ pub fn show_stylus_canvas(
                         }
                     });
             });
+        canvas_overlay_rects.push(tb_area_resp.response.rect);
         let local_h = (tb_area_resp.response.rect.height() / state.zoom).clamp(40.0, 800.0);
         state.tb_measured_heights.insert(tb_id_key, local_h);
     }
@@ -1167,8 +1196,9 @@ pub fn show_stylus_canvas(
             page_origin.x + cb.x * state.zoom,
             page_origin.y + cb.y * state.zoom,
         );
-        egui::Area::new(egui::Id::new(("cb_area", &cb.id)))
+        let cb_area_resp = egui::Area::new(egui::Id::new(("cb_area", &cb.id)))
             .fixed_pos(pos)
+            .order(egui::Order::Middle)
             .show(ctx, |ui| {
                 let block_w = (cb.width * state.zoom).max(180.0);
                 egui::Frame::new()
@@ -1188,8 +1218,10 @@ pub fn show_stylus_canvas(
                                 )
                                 .on_hover_text("Drag code block");
                             if drag_resp.dragged() {
-                                cb.x += drag_resp.drag_delta().x / state.zoom;
-                                cb.y += drag_resp.drag_delta().y / state.zoom;
+                                let max_x = (page.width - cb.width - 8.0).max(8.0);
+                                let max_y = (page.height - cb.height - 8.0).max(8.0);
+                                cb.x = (cb.x + drag_resp.drag_delta().x / state.zoom).clamp(8.0, max_x);
+                                cb.y = (cb.y + drag_resp.drag_delta().y / state.zoom).clamp(8.0, max_y);
                                 event = CanvasEvent::Mutated;
                             }
                             ui.add(
@@ -1210,11 +1242,16 @@ pub fn show_stylus_canvas(
                                 .desired_rows(4)
                                 .text_color(Color32::from_rgb(226, 232, 240)),
                         );
+                        if state.pending_focus_code_id.as_deref() == Some(cb.id.as_str()) {
+                            edit.request_focus();
+                            state.pending_focus_code_id = None;
+                        }
                         if edit.changed() {
                             event = CanvasEvent::Mutated;
                         }
                     });
             });
+        canvas_overlay_rects.push(cb_area_resp.response.rect);
     }
     if let Some(id) = cb_delete {
         let before = PageContentState::capture(page);
@@ -1243,52 +1280,57 @@ pub fn show_stylus_canvas(
         let p3 = Pos2::new(center_scr.x - ux * half_len - nx * half_thick, center_scr.y - uy * half_len - ny * half_thick);
         painter.add(Shape::convex_polygon(
             vec![p0, p1, p2, p3],
-            Color32::from_rgba_unmultiplied(79, 70, 229, 72),
-            EguiStroke::new(1.5_f32, ACCENT),
+            Color32::from_rgba_unmultiplied(59, 130, 246, 42),
+            EguiStroke::new(1.5_f32, Color32::from_rgb(37, 99, 235)),
         ));
-        // Ruler tick marks along top edge
+        // Ruler tick marks along top and bottom edges (keeps center clear for reading PDF/notes)
         let tick_count = 24;
         for i in 1..tick_count {
             let offset = -half_len + (i as f32 / tick_count as f32) * (2.0 * half_len);
-            let tick_len = if i % 4 == 0 { 9.0 * state.zoom } else { 5.0 * state.zoom };
-            let tx = center_scr.x + ux * offset + nx * half_thick;
-            let ty = center_scr.y + uy * offset + ny * half_thick;
+            let tick_len = if i % 4 == 0 { 8.5 * state.zoom } else { 4.5 * state.zoom };
+            let tick_col = Color32::from_rgba_unmultiplied(30, 58, 138, 175);
+            let tx_top = center_scr.x + ux * offset + nx * half_thick;
+            let ty_top = center_scr.y + uy * offset + ny * half_thick;
             painter.line_segment(
-                [Pos2::new(tx, ty), Pos2::new(tx - nx * tick_len, ty - ny * tick_len)],
-                EguiStroke::new(1.0_f32, Color32::from_rgb(49, 46, 129)),
+                [Pos2::new(tx_top, ty_top), Pos2::new(tx_top - nx * tick_len, ty_top - ny * tick_len)],
+                EguiStroke::new(1.0_f32, tick_col),
+            );
+            let tx_bot = center_scr.x + ux * offset - nx * half_thick;
+            let ty_bot = center_scr.y + uy * offset - ny * half_thick;
+            painter.line_segment(
+                [Pos2::new(tx_bot, ty_bot), Pos2::new(tx_bot + nx * tick_len, ty_bot + ny * tick_len)],
+                EguiStroke::new(1.0_f32, tick_col),
             );
         }
-        let deg_pill = Rect::from_center_size(center_scr, Vec2::new(62.0, 20.0));
-        painter.rect_filled(deg_pill, CornerRadius::same(6), Color32::from_rgb(49, 46, 129));
-        painter.text(
-            center_scr,
-            Align2::CENTER_CENTER,
-            format!("{:.0} deg", state.ruler_angle_deg),
-            FontId::proportional(11.5),
-            Color32::WHITE,
-        );
 
         let ruler_ctrl_pos = Pos2::new(
-            (center_scr.x - 135.0).clamp(canvas_rect.left() + 8.0, canvas_rect.right() - 280.0),
-            (center_scr.y + 30.0).clamp(canvas_rect.top() + 8.0, canvas_rect.bottom() - 40.0),
+            (center_scr.x - 165.0).clamp(canvas_rect.left() + 8.0, canvas_rect.right() - 340.0),
+            (center_scr.y + half_thick + 8.0).clamp(canvas_rect.top() + 8.0, canvas_rect.bottom() - 42.0),
         );
-        egui::Area::new(egui::Id::new("concepts_ruler_controls"))
+        let ruler_ctrl_area = egui::Area::new(egui::Id::new("concepts_ruler_controls"))
             .fixed_pos(ruler_ctrl_pos)
+            .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(ui.visuals().window_fill)
                     .stroke(EguiStroke::new(1.0_f32, ACCENT))
-                    .corner_radius(CornerRadius::same(7))
+                    .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let drag = ui
-                                .add(egui::Label::new("Move").sense(Sense::drag()))
+                                .add(egui::Label::new(egui::RichText::new("Move").strong()).sense(Sense::drag()))
                                 .on_hover_text("Drag to reposition ruler");
                             if drag.dragged() {
-                                state.ruler_center.x += drag.drag_delta().x / state.zoom;
-                                state.ruler_center.y += drag.drag_delta().y / state.zoom;
+                                state.ruler_center.x = (state.ruler_center.x + drag.drag_delta().x / state.zoom).clamp(20.0, page.width - 20.0);
+                                state.ruler_center.y = (state.ruler_center.y + drag.drag_delta().y / state.zoom).clamp(20.0, page.height - 20.0);
                             }
+                            ui.label(
+                                egui::RichText::new(format!("{:.0}°", state.ruler_angle_deg))
+                                    .strong()
+                                    .size(11.5)
+                                    .color(ACCENT),
+                            );
                             if ui.small_button("-15").clicked() {
                                 state.ruler_angle_deg = (state.ruler_angle_deg - 15.0).rem_euclid(360.0);
                             }
@@ -1304,13 +1346,31 @@ pub fn show_stylus_canvas(
                             if ui.small_button("+15").clicked() {
                                 state.ruler_angle_deg = (state.ruler_angle_deg + 15.0).rem_euclid(360.0);
                             }
+                            if ui.small_button("x").on_hover_text("Close Ruler").clicked() {
+                                state.ruler_enabled = false;
+                            }
                         });
                     });
             });
+        canvas_overlay_rects.push(ruler_ctrl_area.response.rect);
     }
 
-    // Precision Zoom Window Target Rect + Bottom Magnified Writing Box
+    // Precision Zoom Window Target Rect + Bottom Magnified Writing Box (1:1 aspect + zoomed PDF backing)
     if state.zoom_window_open {
+        let panel_h = 202.0_f32;
+        let panel_w = (canvas_rect.width() - 40.0).clamp(320.0, 740.0);
+        let mag_w = panel_w - 24.0;
+        let mag_h = 152.0_f32;
+        state.zoom_box_size = zoom_box_region_size(mag_w, mag_h);
+        state.zoom_box_origin.x = state
+            .zoom_box_origin
+            .x
+            .clamp(0.0, (page.width - state.zoom_box_size.x).max(0.0));
+        state.zoom_box_origin.y = state
+            .zoom_box_origin
+            .y
+            .clamp(0.0, (page.height - state.zoom_box_size.y).max(0.0));
+
         let target_scr = Rect::from_min_size(
             Pos2::new(
                 page_origin.x + state.zoom_box_origin.x * state.zoom,
@@ -1321,6 +1381,11 @@ pub fn show_stylus_canvas(
                 state.zoom_box_size.y * state.zoom,
             ),
         );
+        painter.rect_filled(
+            target_scr,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(245, 158, 11, 18),
+        );
         painter.rect_stroke(
             target_scr,
             CornerRadius::same(4),
@@ -1328,20 +1393,61 @@ pub fn show_stylus_canvas(
             egui::StrokeKind::Outside,
         );
 
-        let panel_h = 200.0_f32;
-        let panel_w = (canvas_rect.width() - 40.0).clamp(320.0, 740.0);
+        let handle_pos = Pos2::new(
+            target_scr.left().clamp(canvas_rect.left() + 6.0, canvas_rect.right() - 88.0),
+            (target_scr.top() - 22.0).max(canvas_rect.top() + 6.0),
+        );
+        let target_handle_area = egui::Area::new(egui::Id::new("zoom_target_drag_handle"))
+            .fixed_pos(handle_pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(WARN)
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        let drag = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new("Zoom Area")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(Color32::BLACK),
+                                )
+                                .sense(Sense::drag()),
+                            )
+                            .on_hover_text("Drag to reposition zoom target on page");
+                        if drag.dragged() {
+                            state.zoom_box_origin.x = (state.zoom_box_origin.x
+                                + drag.drag_delta().x / state.zoom)
+                                .clamp(0.0, (page.width - state.zoom_box_size.x).max(0.0));
+                            state.zoom_box_origin.y = (state.zoom_box_origin.y
+                                + drag.drag_delta().y / state.zoom)
+                                .clamp(0.0, (page.height - state.zoom_box_size.y).max(0.0));
+                        }
+                    });
+            });
+        canvas_overlay_rects.push(target_handle_area.response.rect);
+
         let box_pos = Pos2::new(
             canvas_rect.center().x - panel_w * 0.5,
-            (canvas_rect.bottom() - panel_h - 14.0).max(canvas_rect.top() + 20.0),
+            (canvas_rect.bottom() - panel_h - 12.0).max(canvas_rect.top() + 20.0),
         );
 
-        egui::Area::new(egui::Id::new("precision_zoom_window"))
+        let zoom_area = egui::Area::new(egui::Id::new("precision_zoom_window"))
             .fixed_pos(box_pos)
+            .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(ui.visuals().window_fill)
                     .stroke(EguiStroke::new(1.5_f32, WARN))
                     .corner_radius(CornerRadius::same(10))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(panel_w - 20.0);
@@ -1352,16 +1458,17 @@ pub fn show_stylus_canvas(
                                     .size(12.0),
                             );
                             if ui.small_button("< Left").clicked() {
-                                state.zoom_box_origin.x = (state.zoom_box_origin.x - 160.0).max(20.0);
+                                state.zoom_box_origin.x =
+                                    (state.zoom_box_origin.x - 160.0).max(0.0);
                             }
                             if ui.small_button("Advance ->").clicked() {
-                                state.zoom_box_origin.x =
-                                    (state.zoom_box_origin.x + 180.0).min(page.width - state.zoom_box_size.x);
+                                state.zoom_box_origin.x = (state.zoom_box_origin.x + 180.0)
+                                    .min((page.width - state.zoom_box_size.x).max(0.0));
                             }
                             if ui.small_button("Next Line").clicked() {
-                                state.zoom_box_origin.x = 86.0;
-                                state.zoom_box_origin.y =
-                                    (state.zoom_box_origin.y + 64.0).min(page.height - state.zoom_box_size.y);
+                                state.zoom_box_origin.x = 40.0;
+                                state.zoom_box_origin.y = (state.zoom_box_origin.y + 64.0)
+                                    .min((page.height - state.zoom_box_size.y).max(0.0));
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("Close").clicked() {
@@ -1370,30 +1477,58 @@ pub fn show_stylus_canvas(
                             });
                         });
 
-                        let mag_w = panel_w - 24.0;
-                        let mag_h = 148.0_f32;
-                        let scale_x = mag_w / state.zoom_box_size.x;
-                        let scale_y = mag_h / state.zoom_box_size.y;
-                        let mag_scale = scale_x.min(scale_y);
-
                         let (mag_rect, mag_resp) =
                             ui.allocate_exact_size(Vec2::new(mag_w, mag_h), Sense::click_and_drag());
                         let mag_painter = ui.painter_at(mag_rect);
                         let pal = page.theme.palette();
                         mag_painter.rect_filled(mag_rect, CornerRadius::same(6), to_color32(pal.bg));
-                        // Baseline guide inside zoom box
-                        let guide_y = mag_rect.top() + mag_rect.height() * 0.72;
-                        mag_painter.line_segment(
-                            [Pos2::new(mag_rect.left(), guide_y), Pos2::new(mag_rect.right(), guide_y)],
-                            EguiStroke::new(1.0_f32, to_color32(pal.line)),
-                        );
 
-                        // Render strokes overlapping the target box
+                        let mag_scale = ZOOM_BOX_MAG;
                         let mag_origin = Pos2::new(
                             mag_rect.left() - state.zoom_box_origin.x * mag_scale,
                             mag_rect.top() - state.zoom_box_origin.y * mag_scale,
                         );
+                        let page_scr_in_mag =
+                            Rect::from_min_size(mag_origin, page_size * mag_scale);
+                        paint_paper_template(
+                            &mag_painter,
+                            page_scr_in_mag,
+                            mag_scale,
+                            page.pattern,
+                            page.theme,
+                            false,
+                        );
+
+                        if let Some((tex_id, pdf_local)) = pdf_tex_local {
+                            let pdf_scr_in_mag = Rect::from_min_max(
+                                Pos2::new(
+                                    mag_origin.x + pdf_local.left() * mag_scale,
+                                    mag_origin.y + pdf_local.top() * mag_scale,
+                                ),
+                                Pos2::new(
+                                    mag_origin.x + pdf_local.right() * mag_scale,
+                                    mag_origin.y + pdf_local.bottom() * mag_scale,
+                                ),
+                            );
+                            mag_painter.image(
+                                tex_id,
+                                pdf_scr_in_mag,
+                                Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+
+                        // Subtle writing baseline guide inside zoom box
+                        let guide_y = mag_rect.top() + mag_rect.height() * 0.72;
+                        mag_painter.line_segment(
+                            [Pos2::new(mag_rect.left(), guide_y), Pos2::new(mag_rect.right(), guide_y)],
+                            EguiStroke::new(1.0_f32, Color32::from_rgba_unmultiplied(150, 145, 135, 90)),
+                        );
+
                         for stroke in &page.strokes {
+                            if !visible_layers.contains_key(stroke.layer_id.as_str()) {
+                                continue;
+                            }
                             let ribbon = build_stroke_ribbon(&stroke.points, &stroke.style);
                             let col = stroke_color_with_opacity(&stroke.style, 1.0);
                             let mesh = ribbon_to_egui_mesh(&ribbon, col, mag_origin, mag_scale);
@@ -1411,11 +1546,16 @@ pub fn show_stylus_canvas(
                             }
                         }
 
-                        // Handle writing directly inside the Zoom Box
                         if !read_only_mode {
+                            let max_lx = state.zoom_box_origin.x + state.zoom_box_size.x;
+                            let max_ly = state.zoom_box_origin.y + state.zoom_box_size.y;
                             if let Some(pos) = mag_resp.interact_pointer_pos() {
-                                let lx = state.zoom_box_origin.x + (pos.x - mag_rect.left()) / mag_scale;
-                                let ly = state.zoom_box_origin.y + (pos.y - mag_rect.top()) / mag_scale;
+                                let lx = (state.zoom_box_origin.x
+                                    + (pos.x - mag_rect.left()) / mag_scale)
+                                    .clamp(state.zoom_box_origin.x, max_lx);
+                                let ly = (state.zoom_box_origin.y
+                                    + (pos.y - mag_rect.top()) / mag_scale)
+                                    .clamp(state.zoom_box_origin.y, max_ly);
                                 let t_ms = now_ms().max(0) as u64;
                                 if mag_resp.drag_started() {
                                     state.zoom_box_drawing = true;
@@ -1449,6 +1589,7 @@ pub fn show_stylus_canvas(
                         }
                     });
             });
+        canvas_overlay_rects.push(zoom_area.response.rect);
     }
 
     // Laser pointer overlay rendering
@@ -1520,9 +1661,9 @@ pub fn show_stylus_canvas(
         }
     }
 
-    // Prevent clicks on Zoom Window / Ruler / Floating Windows from bleeding onto main canvas
-    let over_zoom_box = state.zoom_window_open
-        && pointer_pos.is_some_and(|p| p.y >= canvas_rect.bottom() - 220.0);
+    // Prevent clicks on Zoom Window / Ruler / Code Blocks / Text Blocks / Stickers from bleeding onto main canvas
+    let over_floating_ui = state.zoom_box_drawing
+        || pointer_pos.is_some_and(|p| canvas_overlay_rects.iter().any(|r| r.contains(p)));
 
     let multi_touch_active = ctx.input(|i| i.multi_touch().is_some());
 
@@ -1531,7 +1672,7 @@ pub fn show_stylus_canvas(
             state.pan += response.drag_delta();
             state.clamp_pan(canvas_rect.size(), page_size, view_mode);
         }
-    } else if time_lapse_progress.is_none() && !modal_open && !over_zoom_box && !multi_touch_active {
+    } else if time_lapse_progress.is_none() && !modal_open && !over_floating_ui && !multi_touch_active {
         let t_ms = now_ms().max(0) as u64;
         let to_local = |pos: Pos2| -> (f32, f32) {
             (
@@ -1990,5 +2131,16 @@ mod tests {
         let expected_min_y = 650.0 - 1160.0 * 2.0 - 64.0;
         assert!((st.pan.x - expected_max_x).abs() < 0.01);
         assert!((st.pan.y - expected_min_y).abs() < 0.01);
+    }
+
+    #[test]
+    fn precision_zoom_box_maps_cleanly_within_target_bounds() {
+        let mag_w = 716.0_f32;
+        let mag_h = 152.0_f32;
+        let region = zoom_box_region_size(mag_w, mag_h);
+        let mapped_w = mag_w / ZOOM_BOX_MAG;
+        let mapped_h = mag_h / ZOOM_BOX_MAG;
+        assert!((mapped_w - region.x).abs() < 0.01);
+        assert!((mapped_h - region.y).abs() < 0.01);
     }
 }
