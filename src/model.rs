@@ -751,6 +751,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_llama_port() -> u16 {
+    8081
+}
+
 fn default_quick_colors() -> [[u8; 4]; 3] {
     [
         [16, 15, 15, 255],  // Sumi Black
@@ -772,12 +776,20 @@ pub struct AppSettings {
     pub scribble_to_erase: bool,
     #[serde(default)]
     pub stroke_eraser_mode: bool,
+    #[serde(default = "default_true")]
+    pub auto_save: bool,
     pub palm_rejection: bool,
     pub ollama_host: String,
     #[serde(default)]
     pub allow_remote_ollama: bool,
     pub preferred_ocr_model: String,
     pub preferred_chat_model: String,
+    #[serde(default)]
+    pub llama_server_path: String,
+    #[serde(default)]
+    pub llama_model_path: String,
+    #[serde(default = "default_llama_port")]
+    pub llama_port: u16,
     #[serde(default = "default_quick_colors")]
     pub quick_colors: [[u8; 4]; 3],
     #[serde(default = "default_quick_sizes")]
@@ -792,11 +804,15 @@ impl Default for AppSettings {
             auto_snap_shapes: true,
             scribble_to_erase: true,
             stroke_eraser_mode: false,
+            auto_save: true,
             palm_rejection: true,
-            ollama_host: "http://localhost:11434".to_string(),
+            ollama_host: "http://127.0.0.1:8081".to_string(),
             allow_remote_ollama: false,
             preferred_ocr_model: "moondream".to_string(),
-            preferred_chat_model: "llama3.2:1b".to_string(),
+            preferred_chat_model: "nanbeige".to_string(),
+            llama_server_path: String::new(),
+            llama_model_path: String::new(),
+            llama_port: default_llama_port(),
             quick_colors: default_quick_colors(),
             quick_sizes: default_quick_sizes(),
         }

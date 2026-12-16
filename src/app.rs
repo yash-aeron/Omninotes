@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -14,7 +15,8 @@ use crate::engine::mcp::{
     save_mcp_servers, BuiltInOutcome, McpAsyncResult, McpAsyncWorker, McpToolInfo,
 };
 use crate::engine::ollama::{
-    pick_chat_model, pick_vision_model, AiMode, ChatMessage, OllamaClient, OllamaResponse,
+    auto_discover_gguf_models, auto_discover_llama_server, pick_chat_model, pick_vision_model,
+    AiMode, ChatMessage, LlamaServerManager, OllamaClient, OllamaResponse,
 };
 use crate::engine::pdf::{PdfImportUpdate, PdfImportWorker};
 use crate::engine::pdf_render::{inspect_pdf_page_sizes, PdfRenderWorker};
@@ -121,6 +123,9 @@ pub struct OmninotesApp {
     ai_drawer_spring: Spring,
 
     ollama: OllamaClient,
+    llama_server: LlamaServerManager,
+    llama_poll_at: Option<Instant>,
+    llama_poll_attempts: u8,
     mcp_worker: McpAsyncWorker,
     pdf_worker: PdfImportWorker,
     pdf_renderer: PdfRenderWorker,
@@ -129,6 +134,9 @@ pub struct OmninotesApp {
     last_applied_theme: Option<UiTheme>,
     dirty: bool,
     last_mutation: Instant,
+    last_saved_at: Option<Instant>,
+    last_save_attempt: Instant,
+    last_save_error: Option<String>,
     toast: Option<(String, Instant)>,
 }
 
@@ -137,6 +145,16 @@ impl OmninotesApp {
         install_editorial_fonts(&cc.egui_ctx);
         let mut workspace = load_workspace();
         workspace.ensure_valid();
+        if workspace.settings.llama_server_path.trim().is_empty() {
+            if let Some(p) = auto_discover_llama_server() {
+                workspace.settings.llama_server_path = p.display().to_string();
+            }
+        }
+        if workspace.settings.llama_model_path.trim().is_empty() {
+            if let Some(m) = auto_discover_gguf_models().into_iter().next() {
+                workspace.settings.llama_model_path = m.display().to_string();
+            }
+        }
         let servers = load_mcp_servers();
 
         Self {
@@ -173,6 +191,9 @@ impl OmninotesApp {
             ai_drawer_spring: Spring::drawer(0.0),
 
             ollama: OllamaClient::spawn(),
+            llama_server: LlamaServerManager::default(),
+            llama_poll_at: None,
+            llama_poll_attempts: 0,
             mcp_worker: McpAsyncWorker::spawn(),
             pdf_worker: PdfImportWorker::default(),
             pdf_renderer: PdfRenderWorker::default(),
@@ -181,6 +202,9 @@ impl OmninotesApp {
             last_applied_theme: None,
             dirty: false,
             last_mutation: Instant::now(),
+            last_saved_at: None,
+            last_save_attempt: Instant::now() - Duration::from_secs(10),
+            last_save_error: None,
             toast: None,
         }
     }
@@ -192,6 +216,24 @@ impl OmninotesApp {
     fn mark_dirty(&mut self) {
         self.dirty = true;
         self.last_mutation = Instant::now();
+    }
+
+    fn save_now(&mut self, show_toast: bool) {
+        self.last_save_attempt = Instant::now();
+        match save_workspace(&self.workspace) {
+            Ok(()) => {
+                self.dirty = false;
+                self.last_save_error = None;
+                self.last_saved_at = Some(Instant::now());
+                if show_toast {
+                    self.set_toast("Saved workspace");
+                }
+            }
+            Err(e) => {
+                self.last_save_error = Some(e.clone());
+                self.set_toast(format!("Auto-save error: {e}"));
+            }
+        }
     }
 
     fn active_nb_index(&self) -> usize {
@@ -289,19 +331,34 @@ impl OmninotesApp {
                 OllamaResponse::ModelsChecked {
                     connected,
                     models,
+                    detected_host,
                     error,
                 } => {
                     self.ai_state.ollama_connected = Some(connected);
                     self.ai_state.available_models = models.clone();
                     if connected {
-                        if self.ai_state.selected_model.trim().is_empty() {
+                        self.llama_poll_at = None;
+                        self.llama_poll_attempts = 0;
+                        if let Some(h) = detected_host {
+                            if h != self.workspace.settings.ollama_host {
+                                self.workspace.settings.ollama_host = h;
+                                self.mark_dirty();
+                            }
+                        }
+                        if self.ai_state.selected_model.trim().is_empty()
+                            || !models.iter().any(|m| m == &self.ai_state.selected_model)
+                        {
                             self.ai_state.selected_model = pick_chat_model(
                                 &models,
                                 &self.workspace.settings.preferred_chat_model,
                             );
                         }
-                        self.ai_state.status_message =
-                            format!("{} local models ready", models.len());
+                        self.ai_state.status_message = if let Some(first) = models.first() {
+                            let short = first.rsplit(['\\', '/']).next().unwrap_or(first);
+                            format!("Ready ({short})")
+                        } else {
+                            "Local AI connected".to_string()
+                        };
                     } else if let Some(err) = error {
                         self.ai_state.status_message = err;
                     }
@@ -313,16 +370,17 @@ impl OmninotesApp {
                     error,
                 } => {
                     self.ai_state.is_busy = false;
+                    let short = model.rsplit(['\\', '/']).next().unwrap_or(&model).to_string();
                     if let Some(err) = error {
-                        self.ai_state.status_message = "Ollama request failed".to_string();
+                        self.ai_state.status_message = "Local AI request failed".to_string();
                         self.ai_state.messages.push(ChatMessage {
                             is_user: false,
                             content: err,
-                            model: Some(model),
+                            model: Some(short),
                             timestamp: now_ms(),
                         });
                     } else {
-                        self.ai_state.status_message = format!("Completed with {model}");
+                        self.ai_state.status_message = format!("Completed with {short}");
                         if is_transcription && !reply.is_empty() {
                             let page = self.active_page_mut();
                             page.ai_transcription = Some(reply.clone());
@@ -332,7 +390,7 @@ impl OmninotesApp {
                         self.ai_state.messages.push(ChatMessage {
                             is_user: false,
                             content: reply,
-                            model: Some(model),
+                            model: Some(short),
                             timestamp: now_ms(),
                         });
                     }
@@ -529,7 +587,7 @@ impl OmninotesApp {
                 self.show_layers = false;
                 return;
             }
-            if self.toolbar_state.show_color_wheel || self.toolbar_state.show_pen_settings {
+            if self.toolbar_state.any_popover_open() {
                 self.toolbar_state.close_popover();
                 return;
             }
@@ -546,6 +604,9 @@ impl OmninotesApp {
         if ctrl && ctx.input(|i| i.key_pressed(Key::K)) {
             self.cmd_palette.is_open = !self.cmd_palette.is_open;
             self.cmd_palette.query.clear();
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(Key::S)) {
+            self.save_now(true);
         }
 
         if self.screen != AppScreen::Editor {
@@ -1035,7 +1096,8 @@ impl OmninotesApp {
         };
 
         self.ai_state.is_busy = true;
-        self.ai_state.status_message = format!("Running {model}...");
+        let short_model = model.rsplit(['\\', '/']).next().unwrap_or(&model);
+        self.ai_state.status_message = format!("Running {short_model}...");
         self.ai_state.messages.push(ChatMessage {
             is_user: true,
             content: user_label,
@@ -1168,10 +1230,10 @@ impl OmninotesApp {
             "toggle_sidebar" => self.show_sidebar = !self.show_sidebar,
             "toggle_ai" => {
                 self.show_ai_panel = !self.show_ai_panel;
-                if self.show_ai_panel && self.ai_state.ollama_connected.is_none() {
-                    self.ollama.check_models(
-                        &self.workspace.settings.ollama_host,
+                if self.show_ai_panel && self.ai_state.ollama_connected != Some(true) {
+                    self.ollama.auto_detect(
                         self.workspace.settings.allow_remote_ollama,
+                        self.workspace.settings.llama_port,
                     );
                 }
             }
@@ -1252,6 +1314,17 @@ impl OmninotesApp {
             ToolbarAction::OpenAddPageModal => self.open_add_page_modal(),
             ToolbarAction::Undo => self.do_undo(),
             ToolbarAction::Redo => self.do_redo(),
+            ToolbarAction::SaveNow => self.save_now(true),
+            ToolbarAction::ToggleAutoSave => {
+                self.workspace.settings.auto_save = !self.workspace.settings.auto_save;
+                let msg = if self.workspace.settings.auto_save {
+                    "Auto-Save enabled"
+                } else {
+                    "Auto-Save paused"
+                };
+                self.mark_dirty();
+                self.set_toast(msg);
+            }
             ToolbarAction::SelectTool(pen) => self.select_tool(pen),
             ToolbarAction::SelectShapeKind(kind) => self.shape_kind = kind,
             ToolbarAction::ToggleLaserTrail => {
@@ -1361,10 +1434,10 @@ impl OmninotesApp {
             }
             ToolbarAction::ToggleAiSplit => {
                 self.show_ai_panel = !self.show_ai_panel;
-                if self.show_ai_panel && self.ai_state.ollama_connected.is_none() {
-                    self.ollama.check_models(
-                        &self.workspace.settings.ollama_host,
+                if self.show_ai_panel && self.ai_state.ollama_connected != Some(true) {
+                    self.ollama.auto_detect(
                         self.workspace.settings.allow_remote_ollama,
+                        self.workspace.settings.llama_port,
                     );
                 }
             }
@@ -1546,11 +1619,30 @@ impl eframe::App for OmninotesApp {
             ctx.request_repaint();
         }
 
-        if self.dirty && self.last_mutation.elapsed() >= Duration::from_millis(500) {
-            if let Err(e) = save_workspace(&self.workspace) {
-                self.set_toast(format!("Auto-save error: {e}"));
+        if self.llama_poll_at.is_some_and(|t| Instant::now() >= t) {
+            if self.llama_poll_attempts < 10 && self.ai_state.ollama_connected != Some(true) {
+                self.llama_poll_attempts += 1;
+                self.llama_poll_at = Some(Instant::now() + Duration::from_secs(2));
+                self.ollama.check_models(
+                    &self.workspace.settings.ollama_host,
+                    self.workspace.settings.allow_remote_ollama,
+                );
+            } else {
+                self.llama_poll_at = None;
             }
-            self.dirty = false;
+        }
+        if self.llama_poll_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(600));
+        }
+
+        if self.dirty && self.workspace.settings.auto_save {
+            if self.last_mutation.elapsed() >= Duration::from_millis(500)
+                && self.last_save_attempt.elapsed() >= Duration::from_secs(2)
+            {
+                self.save_now(false);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(520));
+            }
         }
 
         match self.screen {
@@ -1697,6 +1789,9 @@ impl eframe::App for OmninotesApp {
                         self.workspace.settings.auto_snap_shapes,
                         self.workspace.settings.scribble_to_erase,
                         self.workspace.settings.stroke_eraser_mode,
+                        self.workspace.settings.auto_save,
+                        self.dirty,
+                        self.last_save_error.is_some(),
                         self.read_only_mode,
                         self.canvas_state.ruler_enabled,
                         self.canvas_state.zoom_window_open,
@@ -2054,12 +2149,20 @@ impl eframe::App for OmninotesApp {
                         let mut page_clone = self.active_page().clone();
                         let mut host = self.workspace.settings.ollama_host.clone();
                         let mut allow_remote = self.workspace.settings.allow_remote_ollama;
+                        let llama_srv = self.workspace.settings.llama_server_path.clone();
+                        let llama_model = self.workspace.settings.llama_model_path.clone();
+                        let mut llama_port = self.workspace.settings.llama_port;
+                        let llama_running = self.llama_server.is_running();
                         let ai_act = show_ai_panel(
                             ctx,
                             ai_w,
                             &mut page_clone,
                             &mut host,
                             &mut allow_remote,
+                            &llama_srv,
+                            &llama_model,
+                            &mut llama_port,
+                            llama_running,
                             &mut self.ai_state,
                         );
                         if host != self.workspace.settings.ollama_host {
@@ -2068,6 +2171,10 @@ impl eframe::App for OmninotesApp {
                         }
                         if allow_remote != self.workspace.settings.allow_remote_ollama {
                             self.workspace.settings.allow_remote_ollama = allow_remote;
+                            self.mark_dirty();
+                        }
+                        if llama_port != self.workspace.settings.llama_port {
+                            self.workspace.settings.llama_port = llama_port;
                             self.mark_dirty();
                         }
                         if page_clone.ai_transcription != self.active_page().ai_transcription {
@@ -2081,6 +2188,67 @@ impl eframe::App for OmninotesApp {
                                     &self.workspace.settings.ollama_host,
                                     self.workspace.settings.allow_remote_ollama,
                                 );
+                            }
+                            AiPanelAction::AutoDetect => {
+                                self.ai_state.status_message =
+                                    "Scanning local AI servers...".to_string();
+                                self.ollama.auto_detect(
+                                    self.workspace.settings.allow_remote_ollama,
+                                    self.workspace.settings.llama_port,
+                                );
+                            }
+                            AiPanelAction::BrowseGgufModel => {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("GGUF Model", &["gguf"])
+                                    .pick_file()
+                                {
+                                    self.workspace.settings.llama_model_path =
+                                        path.display().to_string();
+                                    self.mark_dirty();
+                                }
+                            }
+                            AiPanelAction::BrowseLlamaServerExe => {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("llama-server Executable", &["exe"])
+                                    .pick_file()
+                                {
+                                    self.workspace.settings.llama_server_path =
+                                        path.display().to_string();
+                                    self.mark_dirty();
+                                }
+                            }
+                            AiPanelAction::StartLlamaServer => {
+                                let srv = self.workspace.settings.llama_server_path.clone();
+                                let mdl = self.workspace.settings.llama_model_path.clone();
+                                let port = self.workspace.settings.llama_port;
+                                match self
+                                    .llama_server
+                                    .start(Path::new(&srv), Path::new(&mdl), port)
+                                {
+                                    Ok(url) => {
+                                        self.workspace.settings.ollama_host = url.clone();
+                                        self.ai_state.ollama_connected = None;
+                                        self.ai_state.status_message =
+                                            format!("Starting llama.cpp on {url}...");
+                                        self.llama_poll_attempts = 0;
+                                        self.llama_poll_at =
+                                            Some(Instant::now() + Duration::from_secs(1));
+                                        self.ollama.check_models(&url, false);
+                                        self.mark_dirty();
+                                    }
+                                    Err(err) => {
+                                        self.ai_state.ollama_connected = Some(false);
+                                        self.ai_state.status_message = err.clone();
+                                        self.set_toast(err);
+                                    }
+                                }
+                            }
+                            AiPanelAction::StopLlamaServer => {
+                                self.llama_server.stop();
+                                self.llama_poll_at = None;
+                                self.ai_state.ollama_connected = Some(false);
+                                self.ai_state.status_message =
+                                    "Stopped managed llama.cpp server".to_string();
                             }
                             AiPanelAction::RunMode(mode) => {
                                 self.trigger_ai_request(Some(mode), None);
@@ -2284,9 +2452,9 @@ impl eframe::App for OmninotesApp {
                     .is_some_and(|p| overlay_rects.iter().any(|r| r.contains(p)));
                 overlay_hovered |= pointer_over_overlay;
 
-                // Only close floating Color Wheel / Pen Settings popovers when clicking directly on canvas outside all overlays
+                // Only close floating Stickers / Tools / Color Wheel / Pen Settings popovers when clicking directly on canvas outside all overlays
                 if !overlay_hovered
-                    && (self.toolbar_state.show_color_wheel || self.toolbar_state.show_pen_settings)
+                    && self.toolbar_state.any_popover_open()
                     && ctx.input(|i| i.pointer.primary_pressed())
                 {
                     if let Some(p) = pointer_pos {
@@ -2629,6 +2797,7 @@ impl eframe::App for OmninotesApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.llama_server.stop();
         let _ = save_workspace(&self.workspace);
     }
 }

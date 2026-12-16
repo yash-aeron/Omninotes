@@ -2,17 +2,17 @@
 
 Omninotes is a native Windows desktop note-taking, PDF annotation, and local AI workspace written in Pure Rust using `eframe`/`egui`, `tiny-skia`, `lopdf`, and Windows `Windows.Data.Pdf`. It compiles to a single standalone executable (`~12.8 MB`) with no Electron, Node.js, or WebView runtime overhead.
 
-**Latest Release:** [Omninotes v2.2.0](https://github.com/yash-aeron/Omninotes/releases/latest) | **License:** [MIT](LICENSE) | **Platform:** Windows 10/11 (x64)
+**Latest Release:** [Omninotes v2.3.0](https://github.com/yash-aeron/Omninotes/releases/latest) | **License:** [MIT](LICENSE) | **Platform:** Windows 10/11 (x64)
 
-![Omninotes Paper Light editor rendering a PDF page with an embedded diagram](docs/screenshots/editor-light-pdf.png)
+![Omninotes clutter-free editor with Goodnotes-style illustrated tool icons and Pen sub-toolbar](docs/screenshots/editor-light-pdf.png)
 
 ## Screenshots
 
 <table>
   <tr>
     <td width="50%">
-      <strong>Cloth-bound notebook shelf</strong><br />
-      <img src="docs/screenshots/library.png" alt="Omninotes library shelf in Paper Light theme" />
+      <strong>Notebook shelf with custom editorial logo</strong><br />
+      <img src="docs/screenshots/library.png" alt="Omninotes library shelf with custom squircle fountain-pen logo" />
     </td>
     <td width="50%">
       <strong>Ink Dark theme and PDF annotation</strong><br />
@@ -21,12 +21,12 @@ Omninotes is a native Windows desktop note-taking, PDF annotation, and local AI 
   </tr>
   <tr>
     <td width="50%">
-      <strong>Color wheel, page groups, and multi-page actions</strong><br />
-      <img src="docs/screenshots/pen-popover-and-select.png" alt="Pen sub-toolbar with HSV color wheel and collapsible PDF page group" />
+      <strong>Visual Stickers &amp; Elements grid picker</strong><br />
+      <img src="docs/screenshots/pen-popover-and-select.png" alt="Goodnotes-style 3-column visual Stickers and Elements grid popover" />
     </td>
     <td width="50%">
-      <strong>Local AI assistant powered by Ollama</strong><br />
-      <img src="docs/screenshots/ai-assistant.png" alt="Local AI Assistant answering a prompt with llama3.2:1b" />
+      <strong>Local AI assistant powered by llama.cpp &amp; Nanbeige 4.3</strong><br />
+      <img src="docs/screenshots/ai-assistant.png" alt="Local AI Assistant connected to llama.cpp server running Nanbeige 4.3" />
     </td>
   </tr>
 </table>
@@ -46,17 +46,18 @@ Omninotes is a native Windows desktop note-taking, PDF annotation, and local AI 
 - **Export formats:** Export full notebooks or multi-page selections (`Select` -> `Export PDF`) as PDFs preserving rendered PDF page backings, pasted images, and vector ink annotations (`src/engine/export.rs`), or export single pages to SVG, PNG (`src/engine/raster.rs`), and Markdown.
 
 ### Workspace layout and theme system
-- **Two-row editorial header and contextual sub-toolbar:** Row 1 holds Library navigation and notebook tabs; Row 2 provides clean icon controls for Lasso, Pen, Eraser, Text, Image, Shapes, Study Tape, Laser, Hand, and Tools alongside Add Page, Export, and overflow menus. Active drawing tools surface a centered horizontal pill above the canvas, paired with a floating top-left Undo/Redo pill (`src/ui/toolbar.rs`).
+- **Two-row Goodnotes-style header and illustrated icons:** Row 1 holds Library navigation, notebook tabs, page title, live `Saved` / `Saving...` autosave pill, and Add Page; Row 2 provides 4x-supersampled illustrated PNG icons (`assets/icons/`) for Lasso, Pen, Eraser, Text, Visual Stickers, Image, Shapes, Study Tape, Laser, Hand, and Tools alongside Export and Overflow popovers (`src/ui/toolbar.rs`, `src/ui/icons.rs`).
+- **Visual Stickers & Elements picker:** Dedicated 3-column miniature visual grid popover for sticky notes, badges (`IMPORTANT`, `TO-DO`, `EXAM TIP`, `KEY IDEA`), checklist boxes, stars, callouts, and saved custom elements (`src/ui/toolbar.rs`).
 - **Editorial theme pair:** Defaults to Paper Light (`#FFFCF0` primary, `#F2F0E5` secondary, `#BC5215` terracotta accent) and includes Ink Dark (`#100F0F` primary, `#1C1B1A` secondary, `#DA702C` accent) using Windows `Segoe UI`, `Georgia`, and `Cascadia Mono` typography (`src/ui/theme.rs`).
 - **Virtualized pages drawer with collapsible groups:** Displays Grid, List, and Bookmarked views for multi-hundred-page books, auto-grouped PDF book sets, browser-style collapsible `PageGroup` headers, batch multi-page `Group`, `Export PDF`, and `Delete` actions, a `Go to Page #` jump box, and password-locked notebooks using 100,000-round salted SHA-256 hashes (`src/ui/pages_panel.rs`).
 
-### Local AI and MCP hub
-- **Ollama and OpenAI-compatible endpoints:** Connects to Ollama at `http://localhost:11434` (`/api/tags`, `/api/generate`) or OpenAI-compatible local servers such as LM Studio and `llama-server` at `http://localhost:1234/v1` (`/v1/models`, `/v1/chat/completions`).
-- **Editable model selector and vision OCR:** Pick discovered local models from the dropdown or type custom model names directly, attach a canvas raster PNG snapshot for multimodal models (`moondream`, `llava`), and stamp responses onto the canvas or convert Q&A output into flashcards (`src/engine/ollama.rs`, `src/ui/ai_panel.rs`).
+### Local AI (`llama.cpp` + Ollama) and MCP hub
+- **First-class `llama.cpp` GGUF launcher & auto-detection:** Auto-discovers `llama-server` and local `.gguf` models (such as Nanbeige 4.3), lets you start/stop `llama-server` directly from the Assistant drawer, scans `:8081`, `:8080`, `:11434`, and `:1234` via **Auto-Detect**, and uses explicit `127.0.0.1` loopback routing with transparent text-only fallback for non-vision GGUF models (`src/engine/ollama.rs`, `src/ui/ai_panel.rs`).
+- **Editable model selector and vision OCR:** Pick discovered local models from the dropdown or type custom model names directly, attach a canvas raster PNG snapshot for multimodal models (`moondream`, `llava`), inspect extracted PDF/ink notes inside the scrollable collapsible **Page Transcription** section, and stamp responses onto the canvas or convert Q&A output into flashcards.
 - **Built-in and external MCP tools:** Includes local `notes_search`, `notes_read_page`, `notes_create_page`, recursive-descent `calculator`, and SSRF-checked `web_fetch` tools, plus external HTTP JSON-RPC MCP server configuration (`src/engine/mcp.rs`).
 
 ### Security and storage guarantees
-- **Crash-safe atomic persistence:** Writes workspace JSON via unique sibling `.tmp` files and automatic `.bak` backups in `%APPDATA%\Omninotes\Omninotes\data` (overrideable with `OMNINOTES_DATA_DIR`).
+- **Retry-safe crash-proof autosave:** Debounces automatic saves (`~0.5 s` after edits with automatic retry on transient failure and toggleable Auto-Save), supports immediate `Ctrl + S` or header-pill saves, and writes workspace JSON atomically via unique sibling `.tmp` files and `.bak` backups in `%APPDATA%\omninotes\Omninotes\data` (overrideable with `OMNINOTES_DATA_DIR`).
 - **Network and parser hardening:** Defaults AI requests to loopback hosts unless explicitly opted in, blocks RFC 1918/link-local/IMDS/loopback SSRF targets, disables automatic HTTP redirects, clamps imported coordinates and stroke counts, and sanitizes SVG/XML and PDF strings (`src/engine/security.rs`).
 
 ## Architecture
@@ -82,7 +83,7 @@ src/
   ui/
     theme.rs            Paper Light / Ink Dark Flexoki palette and font installation
     motion.rs           Spring damping and easing curves for drawers and panels
-    icons.rs            Vector header and stylus tool icons
+    icons.rs            4x-supersampled Goodnotes-style illustrated PNG icon cache
     library.rs          Shelf Grid / List views, search, folder tabs, backup actions
     toolbar.rs          Two-row docked editor header and downward tool popovers
     canvas.rs           Interactive canvas, PDF texture rendering, ruler, zoom box
@@ -98,14 +99,14 @@ src/
 
 Prebuilt Windows x64 binaries and checksums are available on the [Releases page](https://github.com/yash-aeron/Omninotes/releases/latest):
 
-- `Omninotes-2.2.0-windows-x64.zip` (portable archive containing `Omninotes.exe`, `README.md`, and `LICENSE`)
-- `Omninotes-2.2.0-windows-x64.exe` (standalone executable)
+- `Omninotes-2.3.0-windows-x64.zip` (portable archive containing `Omninotes.exe`, `README.md`, and `LICENSE`)
+- `Omninotes-2.3.0-windows-x64.exe` (standalone executable)
 - `SHA256SUMS.txt` (SHA-256 verification file)
 
 Verify a downloaded file in PowerShell before running:
 
 ```powershell
-Get-FileHash .\Omninotes-2.2.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Omninotes-2.3.0-windows-x64.zip -Algorithm SHA256
 ```
 
 ## Build from source
@@ -132,16 +133,18 @@ cargo build --release
 
 ## Local AI setup
 
-1. Install and start a local model server:
-   - **Ollama:** Run `ollama serve` and pull a model (for example `ollama pull llama3.2:1b` or `ollama pull moondream`). Keep Host set to `http://localhost:11434`.
-   - **LM Studio / `llama-server`:** Start the OpenAI-compatible server and set Host in the Assistant drawer to `http://localhost:1234/v1` (adjusting the port as needed).
-2. Click **Assistant** in the top-right header (or press `Ctrl + K` and select **Toggle Local AI Assistant**).
-3. Click **Check** to load available models, or type a custom model tag in the text box next to the dropdown.
+1. Install or run any local AI server:
+   - **`llama.cpp` (`llama-server` / Nanbeige 4.3 GGUF):** Place your `.gguf` model under `%USERPROFILE%\models` or browse to it inside the Assistant drawer under **llama.cpp GGUF Server**, then click **Start Server** (or connect to an already-running `llama-server` on `http://127.0.0.1:8081` or `:8080`).
+   - **Ollama:** Run `ollama serve` and pull a model (for example `ollama pull llama3.2:1b` or `ollama pull moondream`), or click the **Ollama :11434** preset.
+   - **LM Studio:** Enable the local server and click **LM Studio :1234**.
+2. Click the Sparkles AI button in the top-left toolbar (or press `Ctrl + K` and select **Toggle Local AI Assistant**).
+3. Click **Auto-Detect** (or **Check**) to load available models.
 
 ## Keyboard shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
+| `Ctrl + S` | Force save workspace immediately (also auto-saves ~0.5 s after edits) |
 | `Ctrl + K` | Open Command Palette |
 | `Ctrl + P` | Toggle Pages Drawer |
 | `Ctrl + B` | Toggle Notebooks & Sections Sidebar |

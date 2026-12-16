@@ -8,7 +8,7 @@ use eframe::egui::{
 use crate::engine::ink::{build_stroke_ribbon, ribbon_to_egui_mesh, stroke_color_with_opacity};
 use crate::engine::pdf_render::PdfRenderWorker;
 use crate::model::{Page, PageGroup};
-use crate::ui::icons::{draw_tool_icon, ToolIcon};
+use crate::ui::icons::{paint_tool_icon, ToolIcon};
 use crate::ui::templates::paint_paper_template;
 use crate::ui::theme::{to_color32, ACCENT, DANGER, WARN};
 
@@ -111,12 +111,11 @@ fn mini_icon_btn(
             Color32::from_rgba_unmultiplied(150, 145, 135, 32),
         );
     }
-    let fg = if active {
-        ACCENT
-    } else {
-        ui.visuals().text_color()
-    };
-    draw_tool_icon(ui.painter(), rect.center(), icon, fg);
+    let icon_rect = Rect::from_center_size(
+        rect.center(),
+        Vec2::splat((size.x.min(size.y) - 6.0).clamp(14.0, 20.0)),
+    );
+    paint_tool_icon(ui, icon_rect, icon, if active { 1.0 } else { 0.92 });
     resp.on_hover_text(tip)
 }
 

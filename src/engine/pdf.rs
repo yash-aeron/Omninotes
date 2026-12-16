@@ -76,6 +76,50 @@ fn extract_media_box(doc: &Document, page_id: lopdf::ObjectId) -> (f32, f32) {
     }
 }
 
+/// Clean noisy vertical token breaks emitted by `lopdf::extract_text` while keeping paragraphs.
+pub fn clean_extracted_pdf_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let raw_lines: Vec<&str> = normalized.lines().collect();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut prev_blank = false;
+
+    for raw_line in raw_lines {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            prev_blank = true;
+            continue;
+        }
+        if let Some(last) = blocks.last_mut() {
+            let last_ends_sentence = last.ends_with(['.', '!', '?', ':', ';']);
+            let last_ends_op = last.ends_with(['=', '+', '-', '*', '/', '(', '[']);
+            let starts_op = line.starts_with(['=', '+', '-', '*', '/', ',', ')', ']', ':']);
+            let is_fragment_pair = prev_blank
+                && ((last_ends_op && line.len() <= 40)
+                    || starts_op
+                    || (!last_ends_sentence && last.len() <= 24 && line.len() <= 16));
+            if is_fragment_pair {
+                last.push(' ');
+                last.push_str(line);
+                prev_blank = false;
+                continue;
+            }
+        }
+        if !prev_blank {
+            if let Some(last) = blocks.last_mut() {
+                if last.len() <= 32 && line.len() <= 20 && !last.ends_with(['.', '!', '?']) {
+                    last.push(' ');
+                    last.push_str(line);
+                    continue;
+                }
+            }
+        }
+        blocks.push(line.to_string());
+        prev_blank = false;
+    }
+
+    blocks.join("\n\n")
+}
+
 /// Import a PDF from raw bytes into annotatable Omninotes pages via pure-Rust `lopdf`.
 pub fn import_pdf_bytes_with_progress<F>(
     bytes: &[u8],
@@ -120,7 +164,8 @@ where
             .unwrap_or_default()
             .trim()
             .to_string();
-        let extracted_text: String = raw_text.chars().take(6000).collect();
+        let cleaned_text = clean_extracted_pdf_text(&raw_text);
+        let extracted_text: String = cleaned_text.chars().take(6000).collect();
 
         let title = if total == 1 {
             pdf_name.to_string()
@@ -364,5 +409,13 @@ mod tests {
             .unwrap()
             .extracted_text
             .contains("Book content page 250"));
+    }
+
+    #[test]
+    fn cleans_vertical_pdf_token_splits_while_preserving_paragraphs() {
+        let noisy = "my_value\r\n\r\n=\r\n\r\n42\r\n\r\nFirst sentence.\r\n\r\nSecond paragraph has normal full prose.";
+        let cleaned = clean_extracted_pdf_text(noisy);
+        assert!(cleaned.contains("my_value = 42"), "got: {cleaned}");
+        assert!(cleaned.contains("First sentence.\n\nSecond paragraph"), "got: {cleaned}");
     }
 }

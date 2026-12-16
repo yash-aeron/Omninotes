@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use crate::model::{format_ts_short, Notebook, PaperPattern, PaperTheme, UiTheme};
+use crate::ui::icons::{paint_tool_icon, ToolIcon};
 use crate::ui::theme::{
     accent_for, muted_text_for, serif_font, to_color32, ACCENT, DANGER, NOTEBOOK_COLORS, SUCCESS,
     WARN,
@@ -79,6 +80,9 @@ pub fn show_library_view(
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
+                let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
+                paint_tool_icon(ui, logo_rect, ToolIcon::AppLogo, 1.0);
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new("Omninotes")
                         .font(serif_font(24.0))
