@@ -4,10 +4,10 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
-pub const MAX_BACKUP_BYTES: usize = 50 * 1024 * 1024;
-pub const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
+pub const MAX_BACKUP_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_PDF_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024;
-pub const MAX_PDF_PAGES: usize = 200;
+pub const MAX_PDF_PAGES: usize = 5_000;
 pub const MAX_WEB_FETCH_BYTES: usize = 256 * 1024;
 pub const MAX_MCP_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_OLLAMA_RESPONSE_BYTES: usize = 2 * 1024 * 1024;

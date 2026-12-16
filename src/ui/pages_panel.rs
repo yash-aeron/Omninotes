@@ -1,15 +1,16 @@
-use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, RichText, Shape, Stroke, Vec2};
+use eframe::egui::{self, CornerRadius, Margin, Pos2, RichText, Shape, Stroke, Vec2};
 
 use crate::engine::ink::{build_stroke_ribbon, ribbon_to_egui_mesh, stroke_color_with_opacity};
 use crate::model::Page;
 use crate::ui::templates::paint_paper_template;
-use crate::ui::theme::{ACCENT, DANGER, WARN};
+use crate::ui::theme::{serif_font, ACCENT, DANGER, WARN};
 
 pub struct PagesPanelState {
     pub grid_view: bool,
     pub pinned_only: bool,
     pub outline_view: bool,
     pub new_tag_buf: String,
+    pub jump_page_buf: String,
 }
 
 impl Default for PagesPanelState {
@@ -19,6 +20,7 @@ impl Default for PagesPanelState {
             pinned_only: false,
             outline_view: false,
             new_tag_buf: String::new(),
+            jump_page_buf: String::new(),
         }
     }
 }
@@ -39,17 +41,20 @@ pub enum PagesPanelAction {
 
 pub fn show_pages_panel(
     ctx: &egui::Context,
+    drawer_width: f32,
     pages: &[Page],
     active_index: usize,
     state: &mut PagesPanelState,
 ) -> PagesPanelAction {
+    if drawer_width < 8.0 {
+        return PagesPanelAction::None;
+    }
+
     let mut action = PagesPanelAction::None;
 
     egui::SidePanel::left("goodnotes_pages_panel")
-        .resizable(true)
-        .default_width(276.0)
-        .min_width(220.0)
-        .max_width(420.0)
+        .resizable(false)
+        .exact_width(drawer_width)
         .frame(
             egui::Frame::new()
                 .fill(ctx.style().visuals.panel_fill)
@@ -57,24 +62,13 @@ pub fn show_pages_panel(
                 .inner_margin(Margin::same(10)),
         )
         .show(ctx, |ui| {
+            ui.set_max_width((drawer_width - 20.0).max(1.0));
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("Pages ({})", pages.len()))
-                        .strong()
-                        .size(14.0),
+                        .font(serif_font(15.0)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.selectable_label(state.outline_view, "Outline").clicked() {
-                        state.outline_view = !state.outline_view;
-                    }
-                    if !state.outline_view {
-                        if ui.selectable_label(!state.grid_view, "List").clicked() {
-                            state.grid_view = false;
-                        }
-                        if ui.selectable_label(state.grid_view, "Grid").clicked() {
-                            state.grid_view = true;
-                        }
-                    }
                     if ui
                         .selectable_label(state.pinned_only, "Pinned")
                         .on_hover_text("Filter bookmarked pages")
@@ -85,15 +79,24 @@ pub fn show_pages_panel(
                 });
             });
 
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if ui.selectable_label(state.grid_view && !state.outline_view, "Grid").clicked() {
+                    state.outline_view = false;
+                    state.grid_view = true;
+                }
+                if ui.selectable_label(!state.grid_view && !state.outline_view, "List").clicked() {
+                    state.outline_view = false;
+                    state.grid_view = false;
+                }
+                if ui.selectable_label(state.outline_view, "Outline").clicked() {
+                    state.outline_view = !state.outline_view;
+                }
+            });
+
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("+ Add Page").color(Color32::WHITE))
-                            .fill(ACCENT),
-                    )
-                    .clicked()
-                {
+                if ui.button("+ Page").clicked() {
                     action = PagesPanelAction::OpenAddPageModal;
                 }
                 if ui.button("Import PDF").clicked() {
@@ -101,9 +104,34 @@ pub fn show_pages_panel(
                 }
             });
 
-            // Working Tags bar for the currently active page
+            // Quick "Go to Page #" jump input for 1,000+ page PDF books
+            if pages.len() > 5 {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Go to:").size(11.0).weak());
+                    let enter = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut state.jump_page_buf)
+                                .hint_text("Page #")
+                                .desired_width(64.0),
+                        )
+                        .lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (enter || ui.small_button("Go").clicked())
+                        && !state.jump_page_buf.trim().is_empty()
+                    {
+                        if let Ok(num) = state.jump_page_buf.trim().parse::<usize>() {
+                            if num >= 1 && num <= pages.len() {
+                                action = PagesPanelAction::SelectPage(num - 1);
+                            }
+                        }
+                        state.jump_page_buf.clear();
+                    }
+                });
+            }
+
             if let Some(active_page) = pages.get(active_index) {
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Tags:").size(11.0).weak());
                     for tag in &active_page.tags {
@@ -121,7 +149,7 @@ pub fn show_pages_panel(
                         .add(
                             egui::TextEdit::singleline(&mut state.new_tag_buf)
                                 .hint_text("Add #tag...")
-                                .desired_width(140.0),
+                                .desired_width(120.0),
                         )
                         .lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -140,13 +168,12 @@ pub fn show_pages_panel(
             ui.separator();
             ui.add_space(6.0);
 
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let indices: Vec<usize> = (0..pages.len())
-                    .filter(|&i| !state.pinned_only || pages[i].pinned)
-                    .collect();
+            let indices: Vec<usize> = (0..pages.len())
+                .filter(|&i| !state.pinned_only || pages[i].pinned)
+                .collect();
 
-                if state.outline_view {
-                    // GoodNotes Outline & Bookmarks jump list
+            if state.outline_view {
+                egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.label(RichText::new("Pinned Bookmarks").strong().size(12.0));
                     let mut has_pins = false;
                     for (idx, p) in pages.iter().enumerate() {
@@ -168,56 +195,74 @@ pub fn show_pages_panel(
                     }
                     ui.add_space(10.0);
                     ui.label(RichText::new("All Pages Outline").strong().size(12.0));
-                    for &idx in &indices {
-                        let p = &pages[idx];
-                        let tags_str = if p.tags.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" [{}]", p.tags.join(", "))
-                        };
-                        if ui
-                            .selectable_label(
-                                idx == active_index,
-                                format!("{}. {}{}", idx + 1, p.title, tags_str),
-                            )
-                            .clicked()
-                        {
-                            action = PagesPanelAction::SelectPage(idx);
-                        }
-                    }
-                } else if state.grid_view {
-                    egui::Grid::new("pages_thumb_grid")
-                        .num_columns(2)
-                        .spacing(Vec2::new(10.0, 12.0))
-                        .show(ui, |ui| {
-                            for (pos, &idx) in indices.iter().enumerate() {
-                                draw_page_thumb_card(
-                                    ui,
-                                    &pages[idx],
-                                    idx,
+                    let row_h = 22.0;
+                    egui::ScrollArea::vertical().show_rows(ui, row_h, indices.len(), |ui, range| {
+                        for row_pos in range {
+                            let idx = indices[row_pos];
+                            let p = &pages[idx];
+                            let tags_str = if p.tags.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", p.tags.join(", "))
+                            };
+                            if ui
+                                .selectable_label(
                                     idx == active_index,
-                                    pages.len(),
-                                    &mut action,
-                                );
-                                if (pos + 1) % 2 == 0 {
-                                    ui.end_row();
+                                    format!("{}. {}{}", idx + 1, p.title, tags_str),
+                                )
+                                .clicked()
+                            {
+                                action = PagesPanelAction::SelectPage(idx);
+                            }
+                        }
+                    });
+                });
+            } else if state.grid_view {
+                // Virtualized 2-column grid for 60fps scrolling even with 2,000+ page PDF books!
+                let row_count = indices.len().div_ceil(2);
+                let row_height = 180.0;
+                egui::ScrollArea::vertical().show_rows(ui, row_height, row_count, |ui, row_range| {
+                    for row in row_range {
+                        ui.horizontal(|ui| {
+                            for col in 0..2 {
+                                let pos = row * 2 + col;
+                                if let Some(&idx) = indices.get(pos) {
+                                    draw_page_thumb_card(
+                                        ui,
+                                        &pages[idx],
+                                        idx,
+                                        idx == active_index,
+                                        pages.len(),
+                                        &mut action,
+                                    );
                                 }
                             }
                         });
-                } else {
-                    for &idx in &indices {
-                        draw_page_list_row(
-                            ui,
-                            &pages[idx],
-                            idx,
-                            idx == active_index,
-                            pages.len(),
-                            &mut action,
-                        );
-                        ui.add_space(4.0);
+                        ui.add_space(8.0);
                     }
-                }
-            });
+                });
+            } else {
+                let row_height = 48.0;
+                egui::ScrollArea::vertical().show_rows(
+                    ui,
+                    row_height,
+                    indices.len(),
+                    |ui, row_range| {
+                        for pos in row_range {
+                            let idx = indices[pos];
+                            draw_page_list_row(
+                                ui,
+                                &pages[idx],
+                                idx,
+                                idx == active_index,
+                                pages.len(),
+                                &mut action,
+                            );
+                            ui.add_space(4.0);
+                        }
+                    },
+                );
+            }
         });
 
     action
@@ -240,11 +285,11 @@ fn draw_page_thumb_card(
     egui::Frame::new()
         .fill(ui.visuals().window_fill)
         .stroke(border)
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::same(6))
         .show(ui, |ui| {
-            let thumb_w = 104.0_f32;
-            let aspect = (page.height / page.width.max(1.0)).clamp(0.7, 1.6);
+            let thumb_w = 88.0_f32;
+            let aspect = (page.height / page.width.max(1.0)).clamp(0.7, 1.45);
             let thumb_h = (thumb_w * aspect).round();
             let scale = thumb_w / page.width.max(1.0);
 
@@ -255,7 +300,7 @@ fn draw_page_thumb_card(
                 let painter = ui.painter_at(rect);
                 paint_paper_template(&painter, rect, scale, page.pattern, page.theme, true);
 
-                for stroke in page.strokes.iter().take(120) {
+                for stroke in page.strokes.iter().take(100) {
                     let ribbon = build_stroke_ribbon(&stroke.points, &stroke.style);
                     let col = stroke_color_with_opacity(&stroke.style, 1.0);
                     let mesh = ribbon_to_egui_mesh(&ribbon, col, rect.min, scale);

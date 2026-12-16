@@ -2,7 +2,7 @@
 
 > **Pure Rust Stylus-First AI Notes & Digital Stationery Studio**
 
-Omninotes v2.1 is a native desktop note-taking studio written in **100% Pure Rust** using **egui / eframe**, **tiny-skia**, and **lopdf**—with zero Electron, Node.js, or WebView runtime overhead.
+Omninotes v2.2 is a native desktop note-taking studio written in **100% Pure Rust** using **egui / eframe**, **tiny-skia**, and **lopdf**—with zero Electron, Node.js, or WebView runtime overhead. Designed around a **Flexoki Editorial Stationery** palette (warm archival paper `#FFFCF0` / `#F2F0E5` default light mode, warm espresso charcoal `#100F0F` / `#1C1B1A` dark mode, terracotta ink `#BC5215` accents, and native `Segoe UI` + `Georgia` serif + `Cascadia Mono` typography), it pairs tactile cloth-bound shelf design with spring motion, large-book async PDF import, and multi-backend local AI support.
 
 ---
 
@@ -13,23 +13,22 @@ Omninotes v2.1 is a native desktop note-taking studio written in **100% Pure Rus
 - **Stylus & Presentation Tools:** Ballpoint, Fountain Pen, Calligraphy, Brush, Semi-transparent Highlighter, Segment-Accurate Precision Eraser, **Scribble-to-Erase** zig-zag gesture, **Laser Pointer** (Trail & Dot modes), **Active-Recall Study Tape** (click to hide/reveal), **Precision Zoom Writing Box** (`2.4x`), **Rotatable Straightedge Ruler**, Freeform Lasso (Move, Scale, Width, Recolor, Duplicate, Save as Element, Delete), Geometric Shapes, Editable Text Blocks, Code Blocks, and Images.
 - **Auto-Shape Snapping:** Real-time recognition and snapping for Lines, Rectangles, Circles, and Triangles.
 
-### 2. GoodNotes-Style Library, Multi-Tab Notebooks, Elements & Flashcards
-- **Library Shelf & Folders:** Grid and List views organized by Folders, search across titles/tags/notes/PDFs, JSON backup/restore, and **Apple Notes-style Password-Locked Notebooks** (salted 100k-round SHA-256).
-- **Multi-Tab Notebooks & Pages Drawer:** Open multiple notebooks in tabs, view live miniature vector page thumbnails (Grid, List, and **Outline / Bookmarks** views), manage **Page Tags**, pin/reorder/duplicate pages, or toggle **Read-Only Mode**.
-- **Elements & Stickers:** Built-in sticky notes, study badges, checklists, stars, and reusable custom ink Elements saved from Lasso selections.
-- **Study Flashcards (`src/ui/flashcards.rs`):** Built-in Leitner spaced-repetition deck (`Again` / `Good` / `Easy`) with one-click Q/A import from AI outputs.
-- **11 Stationery Templates & 5 Paper Themes:** Blank, College Ruled, Square Grid, Bullet Dot Grid, Cornell Notes, Isometric Grid, Music Manuscript, Daily Reflection, Meeting Minutes, Lecture Notes, and Code & Ink Split across White, Ivory, Legal Yellow, Dark Slate, and OLED Black.
+### 2. Calm Floating Capsule UX, Library Shelf & Multi-Tab Notebooks (`src/ui/toolbar.rs`, `src/ui/motion.rs`, `src/ui/icons.rs`)
+- **Single-Row Header & Bottom Floating Tool Capsule:** Replaces cluttered toolbars with a 44 px header row, a centered floating tool capsule featuring crisp procedural vector glyphs, a spring-sliding active pill, spring-animated contextual popovers (`Pen`, `Mark`, `Erase`, `Lasso`, `Insert`, `Study`, `Hand`), quick ink favorite dots, and corner page/zoom pills.
+- **Library Shelf & Folders:** Elevated book cards in Grid and List views, search across titles/tags/notes/PDFs, JSON backup/restore, and **Apple Notes-style Password-Locked Notebooks** (salted 100k-round SHA-256).
+- **Virtualized Pages Drawer & Spring Animations (`src/ui/pages_panel.rs`):** Smooth spring-damped side drawers, `Go to Page #` quick jump, virtualized thumbnail/list/outline rows built for 1,000+ page PDF books, Page Tags, pin/reorder/duplicate actions, and **Read-Only Mode**.
+- **Elements, Flashcards & Templates:** Built-in sticky notes, badges, custom ink Elements from Lasso selections, Leitner spaced-repetition flashcards (`src/ui/flashcards.rs`), and 11 stationery templates across 5 paper themes.
 
-### 3. Pure-Rust PDF Import & Multi-Format Export (`src/engine/pdf.rs`, `src/engine/export.rs`, `src/engine/raster.rs`)
-- **PDF Import:** Parse PDFs via `lopdf` (`0.48`) into annotatable pages with extracted text.
+### 3. Async 512 MB PDF Book Import & Multi-Format Export (`src/engine/pdf.rs`, `src/engine/export.rs`, `src/engine/raster.rs`)
+- **Background PDF Book Importer (`PdfImportWorker`):** Non-blocking worker thread with a live progress modal supporting books up to **512 MB / 5,000 pages** via `lopdf` (`0.48`), extracting text per page for search and AI context.
 - **Export Formats:** Multi-page vector PDF (`.pdf`), standalone vector SVG (`.svg`), high-DPI raster PNG (`.png`), and structured Markdown (`.md`).
 
-### 4. Offline Ollama Vision & Model Context Protocol (`src/engine/ollama.rs`, `src/engine/mcp.rs`)
-- **Ollama Second Brain:** Rasterizes ink via `tiny-skia` to PNG for local Vision OCR (`moondream`, `llava`, `llama3.2-vision`), action items, math solving, flashcards, summarization, and chat. Remote Ollama hosts are blocked by default unless explicitly opted in.
+### 4. Local AI Second Brain (Ollama + OpenAI-Compatible `/v1`) & MCP (`src/engine/ollama.rs`, `src/engine/mcp.rs`)
+- **Ollama & OpenAI-Compatible Local LLM Support:** Works seamlessly with **Ollama** (`http://localhost:11434`) as well as OpenAI-compatible servers such as LM Studio or `llama-server` (`http://localhost:1234/v1`)—with an editable active model field so custom models like `nanbeige4.3`, `qwen2.5:3b-instruct`, `llama3.2:1b`, or Vision OCR models (`moondream`, `llava`) work out of the box. Remote non-localhost hosts remain blocked by default unless explicitly opted in.
 - **MCP Hub:** Built-in `notes_search`, `notes_read_page`, `notes_create_page`, depth-bounded recursive-descent `calculator`, and SSRF-hardened `web_fetch`, plus external HTTP/JSON-RPC MCP server discovery.
 
 ### 5. Security & Crash-Safe Storage (`src/engine/security.rs`, `src/engine/storage.rs`)
-- **Crash-Safe Atomic Persistence:** Unique temp-file writes with automatic `.bak` backup recovery and size-capped imports (`50 MB` backup/PDF, `15 MB` image, `200` PDF pages).
+- **Crash-Safe Atomic Persistence:** Unique temp-file writes with automatic `.bak` backup recovery and generous safety caps (`512 MB` backup/PDF, `15 MB` image, `5,000` PDF pages).
 - **Network & Input Hardening:** SSRF IP/hostname filtering (blocks loopback, RFC1918, link-local/IMDS, and IPv4-mapped IPv6), disabled blind HTTP redirects, bounded network reads, filename/device-name sanitization, SVG/XML escaping, and numeric/coordinate clamping on imported workspaces.
 
 ---

@@ -2,7 +2,7 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText};
 
 use crate::engine::ollama::{AiMode, ChatMessage};
 use crate::model::Page;
-use crate::ui::theme::{ACCENT, DANGER, SUCCESS, WARN};
+use crate::ui::theme::{serif_font, ACCENT, DANGER, SUCCESS, WARN};
 
 pub struct AiPanelState {
     pub ollama_connected: Option<bool>,
@@ -20,16 +20,11 @@ impl Default for AiPanelState {
         Self {
             ollama_connected: None,
             available_models: Vec::new(),
-            selected_model: "moondream".to_string(),
-            status_message: "Click Check to connect to local Ollama".to_string(),
+            selected_model: String::new(),
+            status_message: "Click Check to connect (Ollama :11434 or OpenAI /v1)".to_string(),
             is_busy: false,
             prompt_input: String::new(),
-            messages: vec![ChatMessage {
-                is_user: false,
-                content: "Local AI Second Brain ready. Connect to Ollama (`http://localhost:11434`) to transcribe handwritten ink via Vision models (moondream / llava) or generate flashcards with Llama 3.2.".to_string(),
-                model: None,
-                timestamp: 0,
-            }],
+            messages: Vec::new(),
             include_canvas_snapshot: true,
         }
     }
@@ -48,18 +43,21 @@ pub enum AiPanelAction {
 
 pub fn show_ai_panel(
     ctx: &egui::Context,
+    drawer_width: f32,
     page: &mut Page,
     ollama_host: &mut String,
     allow_remote_ollama: &mut bool,
     state: &mut AiPanelState,
 ) -> AiPanelAction {
+    if drawer_width < 8.0 {
+        return AiPanelAction::None;
+    }
+
     let mut action = AiPanelAction::None;
 
     egui::SidePanel::right("ai_second_brain_panel")
-        .resizable(true)
-        .default_width(345.0)
-        .min_width(280.0)
-        .max_width(480.0)
+        .resizable(false)
+        .exact_width(drawer_width)
         .frame(
             egui::Frame::new()
                 .fill(ctx.style().visuals.panel_fill)
@@ -68,12 +66,12 @@ pub fn show_ai_panel(
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("AI Second Brain").strong().size(15.0));
+                ui.label(RichText::new("Assistant").font(serif_font(16.0)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("x").clicked() {
+                    if ui.add(egui::Button::new("x").frame(false)).clicked() {
                         action = AiPanelAction::Close;
                     }
-                    if ui.small_button("MCP Hub").clicked() {
+                    if ui.add(egui::Button::new("MCP").frame(false)).clicked() {
                         action = AiPanelAction::OpenMcpHub;
                     }
                 });
@@ -81,8 +79,8 @@ pub fn show_ai_panel(
 
             ui.add_space(4.0);
             let (badge_col, badge_text) = match state.ollama_connected {
-                Some(true) => (SUCCESS, "Ollama Connected"),
-                Some(false) => (DANGER, "Ollama Offline"),
+                Some(true) => (SUCCESS, "Local AI Connected"),
+                Some(false) => (DANGER, "Local AI Offline"),
                 None => (WARN, "Not Checked"),
             };
             ui.horizontal(|ui| {
@@ -97,24 +95,39 @@ pub fn show_ai_panel(
                 ui.add(
                     egui::TextEdit::singleline(ollama_host)
                         .desired_width(f32::INFINITY)
-                        .hint_text("http://localhost:11434"),
+                        .hint_text("http://localhost:11434 or http://localhost:1234/v1"),
                 );
             });
-            ui.checkbox(allow_remote_ollama, "Allow non-localhost Ollama host (opt-in)");
+            ui.checkbox(allow_remote_ollama, "Allow non-localhost AI host (opt-in)");
 
-            if !state.available_models.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Model:").size(11.5).weak());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Model:").size(11.5).weak());
+                let combo_w = if state.available_models.is_empty() {
+                    0.0
+                } else {
+                    126.0
+                };
+                if !state.available_models.is_empty() {
+                    let selected_preview = if state.selected_model.is_empty() {
+                        "Pick..."
+                    } else {
+                        &state.selected_model
+                    };
                     egui::ComboBox::from_id_salt("ollama_model_select")
-                        .selected_text(&state.selected_model)
-                        .width(210.0)
+                        .selected_text(selected_preview)
+                        .width(combo_w)
                         .show_ui(ui, |ui| {
                             for m in &state.available_models {
                                 ui.selectable_value(&mut state.selected_model, m.clone(), m);
                             }
                         });
-                });
-            }
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.selected_model)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("e.g. nanbeige4.3 / qwen2.5"),
+                );
+            });
 
             ui.label(RichText::new(&state.status_message).size(11.0).weak());
             ui.separator();
@@ -145,14 +158,23 @@ pub fn show_ai_panel(
             ui.add_space(6.0);
             ui.separator();
 
-            let avail_h = (ui.available_height() - 185.0).max(120.0);
+            let avail_h = (ui.available_height() - 142.0).max(120.0);
             egui::ScrollArea::vertical()
                 .max_height(avail_h)
+                .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
+                    if state.messages.is_empty() {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("Ollama (:11434) or OpenAI /v1 server. Ask a question or pick an action above.")
+                                .size(11.5)
+                                .weak(),
+                        );
+                    }
                     for msg in &state.messages {
                         let bg = if msg.is_user {
-                            Color32::from_rgba_unmultiplied(99, 102, 241, 34)
+                            Color32::from_rgba_unmultiplied(188, 82, 21, 24)
                         } else {
                             ui.visuals().window_fill
                         };

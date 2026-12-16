@@ -3,7 +3,10 @@ use std::collections::BTreeSet;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use crate::model::{format_ts_short, Notebook, PaperPattern, PaperTheme, UiTheme};
-use crate::ui::theme::{to_color32, ACCENT, DANGER, NOTEBOOK_COLORS, SUCCESS, WARN};
+use crate::ui::theme::{
+    accent_for, muted_text_for, serif_font, to_color32, ACCENT, DANGER, NOTEBOOK_COLORS, SUCCESS,
+    WARN,
+};
 
 pub struct LibraryUiState {
     pub search_query: String,
@@ -30,7 +33,7 @@ impl Default for LibraryUiState {
             new_folder: "General".to_string(),
             new_color: NOTEBOOK_COLORS[0],
             new_pattern: PaperPattern::Ruled,
-            new_theme: PaperTheme::White,
+            new_theme: PaperTheme::Ivory,
             renaming_id: None,
             rename_buffer: String::new(),
         }
@@ -71,43 +74,34 @@ pub fn show_library_view(
         .frame(
             egui::Frame::new()
                 .fill(ctx.style().visuals.panel_fill)
-                .inner_margin(Margin::symmetric(24, 16)),
+                .stroke(ctx.style().visuals.widgets.noninteractive.bg_stroke)
+                .inner_margin(Margin::symmetric(24, 14)),
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Omninotes Studio").size(22.0).strong());
-                    ui.label(
-                        RichText::new("Pure Rust Stylus Ink  •  Offline Ollama Vision  •  Vector PDF")
-                            .size(12.0)
-                            .weak(),
-                    );
-                });
+                ui.label(
+                    RichText::new("Omninotes")
+                        .font(serif_font(24.0))
+                        .color(ui.visuals().text_color()),
+                );
+                ui.add_space(6.0);
+                let count_label = if notebooks.len() == 1 {
+                    "1 notebook".to_string()
+                } else {
+                    format!("{} notebooks", notebooks.len())
+                };
+                ui.label(
+                    RichText::new(count_label)
+                        .size(12.5)
+                        .color(muted_text_for(ui_theme)),
+                );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(if ui_theme == UiTheme::Dark {
-                            "Light UI"
-                        } else {
-                            "Dark UI"
-                        })
-                        .clicked()
-                    {
-                        action = LibraryAction::ToggleUiTheme;
-                    }
-                    if ui.button("Restore Backup").clicked() {
-                        action = LibraryAction::RestoreWorkspace;
-                    }
-                    if ui.button("Backup JSON").clicked() {
-                        action = LibraryAction::BackupWorkspace;
-                    }
-                    if ui.button("Import PDF").clicked() {
-                        action = LibraryAction::ImportPdfAsNotebook;
-                    }
                     let create_btn = egui::Button::new(
-                        RichText::new("+ New Notebook").color(Color32::WHITE).strong(),
+                        RichText::new("New Notebook").color(Color32::WHITE).strong(),
                     )
-                    .fill(ACCENT);
+                    .fill(accent_for(ui_theme))
+                    .corner_radius(CornerRadius::same(6));
                     if ui.add(create_btn).clicked() {
                         state.new_title = "New Notebook".to_string();
                         state.new_folder = if state.selected_folder == "All" {
@@ -116,6 +110,31 @@ pub fn show_library_view(
                             state.selected_folder.clone()
                         };
                         state.show_new_modal = true;
+                    }
+                    if ui
+                        .add(egui::Button::new("Import PDF").frame(false))
+                        .clicked()
+                    {
+                        action = LibraryAction::ImportPdfAsNotebook;
+                    }
+                    if ui.add(egui::Button::new("Backup").frame(false)).clicked() {
+                        action = LibraryAction::BackupWorkspace;
+                    }
+                    if ui.add(egui::Button::new("Restore").frame(false)).clicked() {
+                        action = LibraryAction::RestoreWorkspace;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(if ui_theme == UiTheme::Light {
+                                "Ink Theme"
+                            } else {
+                                "Paper Theme"
+                            })
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        action = LibraryAction::ToggleUiTheme;
                     }
                 });
             });
@@ -128,12 +147,11 @@ pub fn show_library_view(
                 .inner_margin(Margin::same(24)),
         )
         .show(ctx, |ui| {
-            // Search + View Controls
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.search_query)
-                        .hint_text("Search notebooks, folders, page titles, #tags, or PDF text...")
-                        .desired_width(400.0),
+                        .hint_text("Search notebooks, folders, page titles, #tags, or PDF book text...")
+                        .desired_width(420.0),
                 );
                 if !state.search_query.is_empty() && ui.button("Clear").clicked() {
                     state.search_query.clear();
@@ -154,31 +172,42 @@ pub fn show_library_view(
                 });
             });
 
-            // Folder filter bar (GoodNotes nested category shelf)
             let mut folders = BTreeSet::new();
             for nb in notebooks {
                 folders.insert(nb.folder.clone());
             }
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Folders:").size(12.0).weak());
-                if ui
-                    .selectable_label(state.selected_folder == "All", "All")
-                    .clicked()
-                {
+                let mut draw_tab = |label: &str, selected: bool| -> bool {
+                    let fg = if selected {
+                        ui.visuals().text_color()
+                    } else {
+                        muted_text_for(ui_theme)
+                    };
+                    let resp = ui.add(
+                        egui::Button::new(RichText::new(label).size(13.0).color(fg)).frame(false),
+                    );
+                    if selected {
+                        let y = resp.rect.bottom() + 2.0;
+                        ui.painter().line_segment(
+                            [egui::pos2(resp.rect.left() + 4.0, y), egui::pos2(resp.rect.right() - 4.0, y)],
+                            Stroke::new(2.0_f32, accent_for(ui_theme)),
+                        );
+                    }
+                    resp.clicked()
+                };
+
+                if draw_tab("All", state.selected_folder == "All") {
                     state.selected_folder = "All".to_string();
                 }
                 for folder in folders {
-                    if ui
-                        .selectable_label(state.selected_folder == folder, &folder)
-                        .clicked()
-                    {
+                    if draw_tab(&folder, state.selected_folder == folder) {
                         state.selected_folder = folder;
                     }
                 }
             });
 
-            ui.add_space(14.0);
+            ui.add_space(16.0);
 
             let q = state.search_query.trim().to_lowercase();
 
@@ -188,7 +217,6 @@ pub fn show_library_view(
                     ui.add_space(6.0);
                     let mut any_hit = false;
                     for nb in notebooks {
-                        // Do not leak contents of locked notebooks in search until unlocked
                         if nb.is_locked() && !unlocked_ids.contains(&nb.id) {
                             continue;
                         }
@@ -262,8 +290,8 @@ pub fn show_library_view(
 
                 if state.grid_view {
                     let avail_w = ui.available_width();
-                    let card_w = 246.0_f32;
-                    let cols = ((avail_w / (card_w + 16.0)).floor() as usize).max(1);
+                    let card_w = 248.0_f32;
+                    let cols = ((avail_w / (card_w + 18.0)).floor() as usize).max(1);
 
                     egui::Grid::new("notebook_shelf_grid")
                         .spacing(Vec2::new(18.0, 18.0))
@@ -411,123 +439,174 @@ fn draw_notebook_card(
     width: f32,
 ) {
     let cover = to_color32(nb.color);
-    let card_bg = ui.visuals().window_fill;
-    let border = ui.visuals().widgets.noninteractive.bg_stroke;
     let locked_closed = nb.is_locked() && !is_unlocked;
+    let hairline = ui.visuals().widgets.noninteractive.bg_stroke.color;
 
-    egui::Frame::new()
-        .fill(card_bg)
-        .stroke(border)
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(12))
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.set_width(width - 24.0);
+    ui.vertical(|ui| {
+        ui.set_width(width);
 
-                let (cover_rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(width - 24.0, 126.0), egui::Sense::click());
-                ui.painter().rect_filled(
-                    cover_rect,
-                    CornerRadius::same(8),
-                    cover.linear_multiply(0.92),
-                );
-                let spine = egui::Rect::from_min_max(
-                    cover_rect.min,
-                    egui::pos2(cover_rect.left() + 18.0, cover_rect.bottom()),
-                );
-                ui.painter()
-                    .rect_filled(spine, CornerRadius::same(4), cover.linear_multiply(0.65));
+        let (book_rect, resp) =
+            ui.allocate_exact_size(Vec2::new(width - 6.0, 168.0), egui::Sense::click());
 
-                let subtitle = if locked_closed {
-                    "Locked (Password Protected)".to_string()
-                } else {
-                    format!("{} • {}", nb.folder, nb.sections[0].pages[0].pattern.label())
-                };
+        // Warm archival paper block peeking from under the cloth cover
+        let pages_rect = book_rect.translate(Vec2::new(4.0, 4.0));
+        ui.painter().rect_filled(
+            pages_rect,
+            CornerRadius::same(7),
+            Color32::from_rgb(255, 252, 240),
+        );
+        ui.painter().rect_stroke(
+            pages_rect,
+            CornerRadius::same(7),
+            Stroke::new(1.0_f32, hairline),
+            egui::StrokeKind::Inside,
+        );
 
-                ui.painter().text(
-                    cover_rect.center() + Vec2::new(8.0, -8.0),
-                    egui::Align2::CENTER_CENTER,
-                    &nb.title,
-                    egui::FontId::proportional(15.0),
-                    Color32::WHITE,
+        // Soft cast shadow + cloth-bound cover
+        ui.painter().rect_filled(
+            book_rect,
+            CornerRadius::same(7),
+            cover.linear_multiply(0.95),
+        );
+        let spine = egui::Rect::from_min_max(
+            book_rect.min,
+            egui::pos2(book_rect.left() + 20.0, book_rect.bottom()),
+        );
+        ui.painter()
+            .rect_filled(spine, CornerRadius::same(5), cover.linear_multiply(0.68));
+        ui.painter().line_segment(
+            [
+                egui::pos2(book_rect.left() + 21.0, book_rect.top() + 3.0),
+                egui::pos2(book_rect.left() + 21.0, book_rect.bottom() - 3.0),
+            ],
+            Stroke::new(1.0_f32, Color32::from_black_alpha(45)),
+        );
+
+        // Cream paper label plate inset on the book cover
+        let plate_rect = egui::Rect::from_center_size(
+            book_rect.center() + Vec2::new(9.0, -4.0),
+            Vec2::new((width - 66.0).max(110.0), 68.0),
+        );
+        ui.painter().rect_filled(
+            plate_rect,
+            CornerRadius::same(4),
+            Color32::from_rgb(255, 252, 240),
+        );
+        ui.painter().rect_stroke(
+            plate_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, Color32::from_rgb(206, 205, 195)),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            plate_rect.center() + Vec2::new(0.0, -9.0),
+            egui::Align2::CENTER_CENTER,
+            &nb.title,
+            serif_font(15.0),
+            Color32::from_rgb(16, 15, 15),
+        );
+        let subtitle = if locked_closed {
+            "Password Protected".to_string()
+        } else {
+            format!("{} • {}", nb.folder, nb.sections[0].pages[0].pattern.label())
+        };
+        ui.painter().text(
+            plate_rect.center() + Vec2::new(0.0, 12.0),
+            egui::Align2::CENTER_CENTER,
+            subtitle,
+            egui::FontId::proportional(10.5),
+            Color32::from_rgb(111, 110, 105),
+        );
+
+        if resp.hovered() {
+            ui.painter().rect_stroke(
+                book_rect,
+                CornerRadius::same(7),
+                Stroke::new(2.0_f32, ACCENT),
+                egui::StrokeKind::Outside,
+            );
+        }
+        if resp.clicked() {
+            *action = LibraryAction::OpenNotebook(nb.id.clone());
+        }
+
+        ui.add_space(10.0);
+        if state.renaming_id.as_deref() == Some(nb.id.as_str()) {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.rename_buffer)
+                        .desired_width(width - 76.0),
                 );
-                ui.painter().text(
-                    cover_rect.center() + Vec2::new(8.0, 16.0),
-                    egui::Align2::CENTER_CENTER,
-                    subtitle,
-                    egui::FontId::proportional(11.0),
-                    Color32::from_white_alpha(205),
-                );
-                if resp.clicked() {
-                    *action = LibraryAction::OpenNotebook(nb.id.clone());
+                if ui.small_button("Save").clicked() {
+                    *action = LibraryAction::RenameNotebook(
+                        nb.id.clone(),
+                        state.rename_buffer.trim().to_string(),
+                    );
+                    state.renaming_id = None;
                 }
-
-                ui.add_space(8.0);
-                if state.renaming_id.as_deref() == Some(nb.id.as_str()) {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.rename_buffer)
-                                .desired_width(width - 86.0),
-                        );
-                        if ui.button("Save").clicked() {
-                            *action = LibraryAction::RenameNotebook(
-                                nb.id.clone(),
-                                state.rename_buffer.trim().to_string(),
-                            );
-                            state.renaming_id = None;
-                        }
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&nb.title).strong().size(14.0));
-                        if nb.is_locked() {
-                            let (lbl, col) = if is_unlocked {
-                                ("Unlocked", SUCCESS)
-                            } else {
-                                ("Locked", WARN)
-                            };
-                            ui.label(RichText::new(lbl).size(10.5).color(col).strong());
-                        }
-                    });
-                }
-
-                ui.label(
-                    RichText::new(format!(
-                        "{} pages • {} cards • {}",
-                        nb.total_pages(),
-                        nb.flashcards.len(),
-                        format_ts_short(nb.updated_at)
-                    ))
-                    .size(11.0)
-                    .weak(),
-                );
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(if locked_closed { "Unlock" } else { "Open" })
-                        .clicked()
-                    {
-                        *action = LibraryAction::OpenNotebook(nb.id.clone());
-                    }
-                    if ui.button("Rename").clicked() {
-                        state.renaming_id = Some(nb.id.clone());
-                        state.rename_buffer = nb.title.clone();
-                    }
-                    if nb.is_locked() {
-                        if ui.button("Unprotect").clicked() {
-                            *action = LibraryAction::RemoveNotebookLock(nb.id.clone());
-                        }
-                    } else if ui.button("Lock").clicked() {
-                        *action = LibraryAction::PromptLockNotebook(nb.id.clone());
-                    }
-                    if total_notebooks > 1 && ui.button(RichText::new("Del").color(DANGER)).clicked()
-                    {
-                        *action = LibraryAction::DeleteNotebook(nb.id.clone());
-                    }
-                });
             });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&nb.title).strong().size(14.0));
+                if nb.is_locked() {
+                    let (lbl, col) = if is_unlocked {
+                        ("Unlocked", SUCCESS)
+                    } else {
+                        ("Locked", WARN)
+                    };
+                    ui.label(RichText::new(lbl).size(10.5).color(col).strong());
+                }
+            });
+        }
+
+        ui.label(
+            RichText::new(format!(
+                "{} pages • {} cards • {}",
+                nb.total_pages(),
+                nb.flashcards.len(),
+                format_ts_short(nb.updated_at)
+            ))
+            .size(11.0)
+            .weak(),
+        );
+
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(RichText::new(if locked_closed { "Unlock" } else { "Open" }).size(11.5)).frame(false))
+                .clicked()
+            {
+                *action = LibraryAction::OpenNotebook(nb.id.clone());
+            }
+            if ui
+                .add(egui::Button::new(RichText::new("Rename").size(11.5)).frame(false))
+                .clicked()
+            {
+                state.renaming_id = Some(nb.id.clone());
+                state.rename_buffer = nb.title.clone();
+            }
+            if nb.is_locked() {
+                if ui
+                    .add(egui::Button::new(RichText::new("Unprotect").size(11.5)).frame(false))
+                    .clicked()
+                {
+                    *action = LibraryAction::RemoveNotebookLock(nb.id.clone());
+                }
+            } else if ui
+                .add(egui::Button::new(RichText::new("Lock").size(11.5)).frame(false))
+                .clicked()
+            {
+                *action = LibraryAction::PromptLockNotebook(nb.id.clone());
+            }
+            if total_notebooks > 1
+                && ui
+                    .add(egui::Button::new(RichText::new("Delete").size(11.5).color(DANGER)).frame(false))
+                    .clicked()
+            {
+                *action = LibraryAction::DeleteNotebook(nb.id.clone());
+            }
         });
+    });
 }
 
 fn draw_notebook_row(
@@ -547,7 +626,8 @@ fn draw_notebook_row(
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (swatch, _) = ui.allocate_exact_size(Vec2::new(10.0, 28.0), egui::Sense::hover());
+                let (swatch, _) =
+                    ui.allocate_exact_size(Vec2::new(10.0, 28.0), egui::Sense::hover());
                 ui.painter().rect_filled(swatch, CornerRadius::same(3), cover);
 
                 if state.renaming_id.as_deref() == Some(nb.id.as_str()) {
@@ -591,7 +671,10 @@ fn draw_notebook_row(
                         state.renaming_id = Some(nb.id.clone());
                         state.rename_buffer = nb.title.clone();
                     }
-                    if ui.button(if locked_closed { "Unlock" } else { "Open" }).clicked() {
+                    if ui
+                        .button(if locked_closed { "Unlock" } else { "Open" })
+                        .clicked()
+                    {
                         *action = LibraryAction::OpenNotebook(nb.id.clone());
                     }
                 });

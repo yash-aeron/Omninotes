@@ -1,8 +1,10 @@
 pub mod ai_panel;
 pub mod canvas;
 pub mod flashcards;
+pub mod icons;
 pub mod library;
 pub mod modals;
+pub mod motion;
 pub mod pages_panel;
 pub mod sidebar;
 pub mod templates;

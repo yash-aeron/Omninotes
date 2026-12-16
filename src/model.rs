@@ -69,24 +69,6 @@ pub enum PenType {
 }
 
 impl PenType {
-    pub fn label(self) -> &'static str {
-        match self {
-            PenType::Ballpoint => "Ballpoint",
-            PenType::Fountain => "Fountain",
-            PenType::Calligraphy => "Calligraphy",
-            PenType::Brush => "Brush",
-            PenType::Highlighter => "Highlighter",
-            PenType::Eraser => "Eraser",
-            PenType::Lasso => "Lasso",
-            PenType::Shape => "Shape",
-            PenType::Tape => "Tape",
-            PenType::Laser => "Laser",
-            PenType::Text => "Text",
-            PenType::Code => "Code",
-            PenType::Pan => "Pan",
-        }
-    }
-
     pub fn is_ink_tool(self) -> bool {
         matches!(
             self,
@@ -289,24 +271,24 @@ impl PaperTheme {
                 is_dark: false,
             },
             PaperTheme::Ivory => PaperThemePalette {
-                bg: [252, 248, 236, 255],
-                line: [227, 217, 194, 255],
-                accent: [217, 119, 102, 255],
-                default_ink: [41, 37, 36, 255],
+                bg: [255, 252, 240, 255],
+                line: [228, 224, 212, 255],
+                accent: [208, 128, 114, 255],
+                default_ink: [16, 15, 15, 255],
                 is_dark: false,
             },
             PaperTheme::LegalYellow => PaperThemePalette {
                 bg: [254, 247, 198, 255],
                 line: [222, 210, 140, 255],
-                accent: [220, 88, 96, 255],
-                default_ink: [28, 35, 52, 255],
+                accent: [190, 96, 84, 255],
+                default_ink: [28, 27, 26, 255],
                 is_dark: false,
             },
             PaperTheme::DarkSlate => PaperThemePalette {
-                bg: [24, 29, 41, 255],
-                line: [46, 55, 76, 255],
-                accent: [129, 140, 248, 255],
-                default_ink: [238, 242, 255, 255],
+                bg: [28, 27, 26, 255],
+                line: [52, 51, 49, 255],
+                accent: [218, 112, 44, 255],
+                default_ink: [232, 228, 218, 255],
                 is_dark: true,
             },
             PaperTheme::OledBlack => PaperThemePalette {
@@ -754,9 +736,9 @@ fn default_true() -> bool {
 
 fn default_quick_colors() -> [[u8; 4]; 3] {
     [
-        [24, 32, 48, 255],  // Obsidian
-        [37, 99, 235, 255], // Cobalt
-        [220, 38, 38, 255], // Crimson
+        [16, 15, 15, 255],  // Sumi Black
+        [32, 94, 166, 255], // Prussian Blue
+        [175, 48, 41, 255], // Vermilion
     ]
 }
 
@@ -787,7 +769,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             view_mode: ViewMode::Classic,
-            ui_theme: UiTheme::Dark,
+            ui_theme: UiTheme::Light,
             auto_snap_shapes: true,
             scribble_to_erase: true,
             palm_rejection: true,
@@ -818,9 +800,9 @@ impl WorkspaceData {
     pub fn default_initial() -> Self {
         let nb = Notebook::new(
             "My Notes",
-            [99, 102, 241, 255],
+            [188, 82, 21, 255],
             PaperPattern::Ruled,
-            PaperTheme::White,
+            PaperTheme::Ivory,
         );
         let active_id = nb.id.clone();
         Self {
@@ -838,9 +820,9 @@ impl WorkspaceData {
         if self.notebooks.is_empty() {
             let nb = Notebook::new(
                 "My Notes",
-                [99, 102, 241, 255],
+                [188, 82, 21, 255],
                 PaperPattern::Ruled,
-                PaperTheme::White,
+                PaperTheme::Ivory,
             );
             self.active_notebook_id = nb.id.clone();
             self.notebooks.push(nb);

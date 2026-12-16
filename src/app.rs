@@ -15,7 +15,7 @@ use crate::engine::mcp::{
 use crate::engine::ollama::{
     pick_chat_model, pick_vision_model, AiMode, ChatMessage, OllamaClient, OllamaResponse,
 };
-use crate::engine::pdf::import_pdf_file;
+use crate::engine::pdf::{PdfImportUpdate, PdfImportWorker};
 use crate::engine::raster::render_page_to_png;
 use crate::engine::security::{
     hash_password, sanitize_filename, verify_password, MAX_BACKUP_BYTES, MAX_IMAGE_BYTES,
@@ -38,10 +38,13 @@ use crate::ui::modals::{
     show_mcp_modal, show_timelapse_window, AddPageAction, AddPageModalState, CommandEntry,
     CommandPaletteState, HistoryModalAction, McpModalAction, McpModalState, TimeLapseState,
 };
+use crate::ui::motion::Spring;
 use crate::ui::pages_panel::{show_pages_panel, PagesPanelAction, PagesPanelState};
 use crate::ui::sidebar::{show_notebook_sidebar, SidebarAction, SidebarState};
-use crate::ui::theme::{apply_studio_theme, ACCENT};
-use crate::ui::toolbar::{show_studio_toolbar, ToolbarAction};
+use crate::ui::theme::{apply_studio_theme, capsule_colors, install_editorial_fonts, ACCENT};
+use crate::ui::toolbar::{
+    show_floating_tool_capsule, show_top_header, ToolbarAction, ToolbarUiState,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppScreen {
@@ -101,6 +104,7 @@ pub struct OmninotesApp {
     canvas_state: CanvasUiState,
     pages_state: PagesPanelState,
     sidebar_state: SidebarState,
+    toolbar_state: ToolbarUiState,
     ai_state: AiPanelState,
     cmd_palette: CommandPaletteState,
     add_page_modal: AddPageModalState,
@@ -109,8 +113,13 @@ pub struct OmninotesApp {
     mcp_modal: McpModalState,
     builtin_tools: Vec<McpToolInfo>,
 
+    pages_drawer_spring: Spring,
+    ai_drawer_spring: Spring,
+
     ollama: OllamaClient,
     mcp_worker: McpAsyncWorker,
+    pdf_worker: PdfImportWorker,
+    pdf_import_status: Option<(usize, usize, String)>,
 
     last_applied_theme: Option<UiTheme>,
     dirty: bool,
@@ -119,7 +128,8 @@ pub struct OmninotesApp {
 }
 
 impl OmninotesApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_editorial_fonts(&cc.egui_ctx);
         let mut workspace = load_workspace();
         workspace.ensure_valid();
         let servers = load_mcp_servers();
@@ -145,6 +155,7 @@ impl OmninotesApp {
             canvas_state: CanvasUiState::default(),
             pages_state: PagesPanelState::default(),
             sidebar_state: SidebarState::default(),
+            toolbar_state: ToolbarUiState::default(),
             ai_state: AiPanelState::default(),
             cmd_palette: CommandPaletteState::default(),
             add_page_modal: AddPageModalState::default(),
@@ -153,8 +164,13 @@ impl OmninotesApp {
             mcp_modal: McpModalState::new(servers),
             builtin_tools: built_in_tools(),
 
+            pages_drawer_spring: Spring::drawer(248.0),
+            ai_drawer_spring: Spring::drawer(0.0),
+
             ollama: OllamaClient::spawn(),
             mcp_worker: McpAsyncWorker::spawn(),
+            pdf_worker: PdfImportWorker::default(),
+            pdf_import_status: None,
 
             last_applied_theme: None,
             dirty: false,
@@ -266,10 +282,12 @@ impl OmninotesApp {
                     self.ai_state.ollama_connected = Some(connected);
                     self.ai_state.available_models = models.clone();
                     if connected {
-                        self.ai_state.selected_model = pick_vision_model(
-                            &models,
-                            &self.workspace.settings.preferred_ocr_model,
-                        );
+                        if self.ai_state.selected_model.trim().is_empty() {
+                            self.ai_state.selected_model = pick_chat_model(
+                                &models,
+                                &self.workspace.settings.preferred_chat_model,
+                            );
+                        }
                         self.ai_state.status_message =
                             format!("{} local models ready", models.len());
                     } else if let Some(err) = error {
@@ -343,6 +361,71 @@ impl OmninotesApp {
                 }
             }
         }
+
+        while let Some(upd) = self.pdf_worker.try_recv() {
+            match upd {
+                PdfImportUpdate::Progress {
+                    current,
+                    total,
+                    filename,
+                } => {
+                    self.pdf_import_status = Some((current, total, filename));
+                }
+                PdfImportUpdate::Finished {
+                    into_current_notebook,
+                    title,
+                    result,
+                } => {
+                    self.pdf_import_status = None;
+                    match result {
+                        Ok(pages) => {
+                            let count = pages.len();
+                            if into_current_notebook {
+                                let sec = self.active_nb_mut().active_section_mut();
+                                let insert_at = (sec.active_page_index + 1).min(sec.pages.len());
+                                for (offset, p) in pages.into_iter().enumerate() {
+                                    sec.pages.insert(insert_at + offset, p);
+                                }
+                                sec.active_page_index = insert_at;
+                                self.active_nb_mut().updated_at = now_ms();
+                                self.canvas_state.invalidate_stroke_cache();
+                                self.mark_dirty();
+                                self.set_toast(format!("Imported {count} PDF page(s)"));
+                            } else {
+                                let now = now_ms();
+                                let sec = Section {
+                                    id: Uuid::new_v4().to_string(),
+                                    title: "PDF Book".to_string(),
+                                    pages,
+                                    active_page_index: 0,
+                                };
+                                let nb = Notebook {
+                                    id: Uuid::new_v4().to_string(),
+                                    title: title.clone(),
+                                    color: [59, 130, 246, 255],
+                                    folder: "PDFs".to_string(),
+                                    lock_hash: None,
+                                    flashcards: Vec::new(),
+                                    active_section_id: sec.id.clone(),
+                                    sections: vec![sec],
+                                    created_at: now,
+                                    updated_at: now,
+                                };
+                                let nb_id = nb.id.clone();
+                                self.workspace.notebooks.push(nb);
+                                self.workspace.active_notebook_id = nb_id.clone();
+                                self.ensure_tab_open(&nb_id);
+                                self.screen = AppScreen::Editor;
+                                self.canvas_state.invalidate_stroke_cache();
+                                self.mark_dirty();
+                                self.set_toast(format!("Opened '{title}' ({count} pages)"));
+                            }
+                        }
+                        Err(err) => self.set_toast(format!("PDF import failed: {err}")),
+                    }
+                }
+            }
+        }
     }
 
     fn close_major_modals(&mut self) {
@@ -380,6 +463,10 @@ impl OmninotesApp {
             }
             if self.show_layers {
                 self.show_layers = false;
+                return;
+            }
+            if self.toolbar_state.open_popover.is_some() {
+                self.toolbar_state.close_popover();
                 return;
             }
         }
@@ -496,69 +583,40 @@ impl OmninotesApp {
     }
 
     fn import_pdf_into_current_notebook(&mut self) {
+        if self.pdf_import_status.is_some() {
+            self.set_toast("PDF import already in progress");
+            return;
+        }
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("PDF Document", &["pdf"])
             .pick_file()
         {
-            match import_pdf_file(&path) {
-                Ok(new_pages) => {
-                    let count = new_pages.len();
-                    let sec = self.active_nb_mut().active_section_mut();
-                    let insert_at = sec.active_page_index + 1;
-                    for (offset, p) in new_pages.into_iter().enumerate() {
-                        sec.pages.insert(insert_at + offset, p);
-                    }
-                    sec.active_page_index = insert_at;
-                    self.active_nb_mut().updated_at = now_ms();
-                    self.mark_dirty();
-                    self.set_toast(format!("Imported {count} PDF page(s)"));
-                }
-                Err(err) => self.set_toast(format!("PDF import failed: {err}")),
-            }
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("document.pdf")
+                .to_string();
+            self.pdf_import_status = Some((0, 0, name));
+            self.pdf_worker.start_import(path, true);
         }
     }
 
     fn import_pdf_as_new_notebook(&mut self) {
+        if self.pdf_import_status.is_some() {
+            self.set_toast("PDF import already in progress");
+            return;
+        }
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("PDF Document", &["pdf"])
             .pick_file()
         {
-            match import_pdf_file(&path) {
-                Ok(pages) => {
-                    let title = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Imported PDF")
-                        .to_string();
-                    let now = now_ms();
-                    let sec = Section {
-                        id: Uuid::new_v4().to_string(),
-                        title: "PDF Document".to_string(),
-                        pages,
-                        active_page_index: 0,
-                    };
-                    let nb = Notebook {
-                        id: Uuid::new_v4().to_string(),
-                        title,
-                        color: [59, 130, 246, 255],
-                        folder: "PDFs".to_string(),
-                        lock_hash: None,
-                        flashcards: Vec::new(),
-                        active_section_id: sec.id.clone(),
-                        sections: vec![sec],
-                        created_at: now,
-                        updated_at: now,
-                    };
-                    let nb_id = nb.id.clone();
-                    self.workspace.notebooks.push(nb);
-                    self.workspace.active_notebook_id = nb_id.clone();
-                    self.ensure_tab_open(&nb_id);
-                    self.screen = AppScreen::Editor;
-                    self.mark_dirty();
-                    self.set_toast("Opened PDF as new notebook");
-                }
-                Err(err) => self.set_toast(format!("PDF import failed: {err}")),
-            }
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("book.pdf")
+                .to_string();
+            self.pdf_import_status = Some((0, 0, name));
+            self.pdf_worker.start_import(path, false);
         }
     }
 
@@ -679,6 +737,12 @@ impl OmninotesApp {
         let host = self.workspace.settings.ollama_host.clone();
         let allow_remote = self.workspace.settings.allow_remote_ollama;
 
+        let pdf_snippet: String = page
+            .pdf_backing
+            .as_ref()
+            .map(|p| p.extracted_text.chars().take(6000).collect())
+            .unwrap_or_default();
+
         let page_context = format!(
             "Page Title: {}\nTemplate: {}\nTyped Notes: {}\nCode Snippets: {}\nPDF Text: {}",
             page.title,
@@ -693,13 +757,19 @@ impl OmninotesApp {
                 .map(|c| c.code.as_str())
                 .collect::<Vec<_>>()
                 .join("\n"),
-            page.pdf_backing
-                .as_ref()
-                .map(|p| p.extracted_text.as_str())
-                .unwrap_or("")
+            pdf_snippet,
         );
 
-        let image_b64 = if self.ai_state.include_canvas_snapshot && !page.strokes.is_empty() {
+        let typed_model = self.ai_state.selected_model.trim().to_string();
+        let wants_vision_mode = mode == Some(AiMode::Transcribe);
+        let chosen_is_vision = ["moondream", "llava", "vision", "vl", "minicpm-v"]
+            .iter()
+            .any(|k| typed_model.to_lowercase().contains(k));
+
+        let image_b64 = if self.ai_state.include_canvas_snapshot
+            && !page.strokes.is_empty()
+            && (wants_vision_mode || chosen_is_vision)
+        {
             render_page_to_png(&page, 1.0)
                 .ok()
                 .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
@@ -722,10 +792,16 @@ impl OmninotesApp {
             )
         };
 
-        let model = if image_b64.is_some() {
+        let model = if !typed_model.is_empty() {
+            if wants_vision_mode && image_b64.is_some() {
+                pick_vision_model(&self.ai_state.available_models, &typed_model)
+            } else {
+                typed_model
+            }
+        } else if wants_vision_mode && image_b64.is_some() {
             pick_vision_model(
                 &self.ai_state.available_models,
-                &self.ai_state.selected_model,
+                &self.workspace.settings.preferred_ocr_model,
             )
         } else {
             pick_chat_model(
@@ -894,6 +970,148 @@ impl OmninotesApp {
         }
     }
 
+    fn handle_toolbar_action(&mut self, tb_act: ToolbarAction) {
+        match tb_act {
+            ToolbarAction::None => {}
+            ToolbarAction::GoLibrary => self.screen = AppScreen::Library,
+            ToolbarAction::SwitchTab(id) => self.try_open_notebook(id, None),
+            ToolbarAction::CloseTab(id) => {
+                if self.workspace.open_notebook_tabs.len() > 1 {
+                    self.workspace.open_notebook_tabs.retain(|t| t != &id);
+                    if self.workspace.active_notebook_id == id {
+                        let next = self.workspace.open_notebook_tabs[0].clone();
+                        self.workspace.active_notebook_id = next;
+                        self.sync_default_ink_for_page();
+                    }
+                    self.mark_dirty();
+                }
+            }
+            ToolbarAction::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+            ToolbarAction::TogglePagesPanel => self.show_pages_panel = !self.show_pages_panel,
+            ToolbarAction::OpenAddPageModal => self.open_add_page_modal(),
+            ToolbarAction::Undo => self.do_undo(),
+            ToolbarAction::Redo => self.do_redo(),
+            ToolbarAction::SelectTool(pen) => self.select_tool(pen),
+            ToolbarAction::SelectShapeKind(kind) => self.shape_kind = kind,
+            ToolbarAction::ToggleLaserTrail => {
+                self.canvas_state.laser_trail_mode = !self.canvas_state.laser_trail_mode;
+            }
+            ToolbarAction::ToggleTapeAll(reveal) => {
+                let before = PageContentState::capture(self.active_page());
+                let page = self.active_page_mut();
+                for t in &mut page.tape_strips {
+                    t.revealed = reveal;
+                }
+                page.touch();
+                let pid = page.id.clone();
+                self.history.push(&pid, before);
+                self.mark_dirty();
+            }
+            ToolbarAction::AddSticker(kind) => self.add_sticker_to_page(kind),
+            ToolbarAction::StampCustomElement(id) => self.stamp_custom_element(&id),
+            ToolbarAction::DeleteCustomElement(id) => {
+                self.workspace.custom_elements.retain(|e| e.id != id);
+                self.mark_dirty();
+            }
+            ToolbarAction::InsertImage => self.insert_image_onto_page(),
+            ToolbarAction::ImportPdf => self.import_pdf_into_current_notebook(),
+            ToolbarAction::ToggleAutoSnap => {
+                self.workspace.settings.auto_snap_shapes =
+                    !self.workspace.settings.auto_snap_shapes;
+                self.mark_dirty();
+            }
+            ToolbarAction::ToggleScribbleErase => {
+                self.workspace.settings.scribble_to_erase =
+                    !self.workspace.settings.scribble_to_erase;
+                self.mark_dirty();
+            }
+            ToolbarAction::ToggleReadOnly => {
+                self.read_only_mode = !self.read_only_mode;
+            }
+            ToolbarAction::ToggleRuler => {
+                self.canvas_state.ruler_enabled = !self.canvas_state.ruler_enabled;
+            }
+            ToolbarAction::ToggleZoomWindow => {
+                self.canvas_state.zoom_window_open = !self.canvas_state.zoom_window_open;
+            }
+            ToolbarAction::ToggleViewMode => {
+                self.workspace.settings.view_mode = match self.workspace.settings.view_mode {
+                    ViewMode::Classic => ViewMode::Infinite,
+                    ViewMode::Infinite => ViewMode::Classic,
+                };
+                self.canvas_state.reset_view();
+                self.mark_dirty();
+            }
+            ToolbarAction::SetPattern(pat) => {
+                let p = self.active_page_mut();
+                p.pattern = pat;
+                p.touch();
+                self.mark_dirty();
+            }
+            ToolbarAction::SetTheme(th) => {
+                let p = self.active_page_mut();
+                p.theme = th;
+                p.touch();
+                self.sync_default_ink_for_page();
+                self.mark_dirty();
+            }
+            ToolbarAction::ToggleUiTheme => {
+                self.workspace.settings.ui_theme = match self.workspace.settings.ui_theme {
+                    UiTheme::Dark => UiTheme::Light,
+                    UiTheme::Light => UiTheme::Dark,
+                };
+                self.mark_dirty();
+            }
+            ToolbarAction::ToggleFlashcards => {
+                let next = !self.flashcards_state.is_open;
+                self.close_major_modals();
+                self.flashcards_state.is_open = next;
+            }
+            ToolbarAction::ToggleLayers => self.show_layers = !self.show_layers,
+            ToolbarAction::ToggleTimeLapse => {
+                self.timelapse_state.is_open = !self.timelapse_state.is_open;
+                if self.timelapse_state.is_open {
+                    self.timelapse_state.progress = 0.01;
+                    self.timelapse_state.is_playing = true;
+                } else {
+                    self.timelapse_state.progress = 1.0;
+                    self.timelapse_state.is_playing = false;
+                }
+            }
+            ToolbarAction::ToggleHistory => {
+                let next = !self.show_history_modal;
+                self.close_major_modals();
+                self.show_history_modal = next;
+            }
+            ToolbarAction::ClearPage => self.execute_command("clear_page"),
+            ToolbarAction::ExportPdf => self.export_pdf_dialog(),
+            ToolbarAction::ExportSvg => self.export_svg_dialog(),
+            ToolbarAction::ExportPng => self.export_png_dialog(),
+            ToolbarAction::ExportMarkdown => self.export_markdown_dialog(),
+            ToolbarAction::ToggleMcp => {
+                let next = !self.mcp_modal.is_open;
+                self.close_major_modals();
+                self.mcp_modal.is_open = next;
+            }
+            ToolbarAction::ToggleAiSplit => {
+                self.show_ai_panel = !self.show_ai_panel;
+                if self.show_ai_panel && self.ai_state.ollama_connected.is_none() {
+                    self.ollama.check_models(
+                        &self.workspace.settings.ollama_host,
+                        self.workspace.settings.allow_remote_ollama,
+                    );
+                }
+            }
+            ToolbarAction::OpenCommandPalette => {
+                self.cmd_palette.is_open = true;
+                self.cmd_palette.query.clear();
+            }
+            ToolbarAction::ToggleFocusMode => {
+                self.is_focus_mode = !self.is_focus_mode;
+            }
+        }
+    }
+
     fn show_lock_modal(&mut self, ctx: &egui::Context) {
         if !self.lock_modal.is_open {
             return;
@@ -1036,6 +1254,27 @@ impl eframe::App for OmninotesApp {
         self.poll_background_workers();
         self.handle_global_shortcuts(ctx);
 
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        self.pages_drawer_spring.set_target(
+            if self.screen == AppScreen::Editor && !self.is_focus_mode && self.show_pages_panel {
+                248.0
+            } else {
+                0.0
+            },
+        );
+        self.ai_drawer_spring.set_target(
+            if self.screen == AppScreen::Editor && !self.is_focus_mode && self.show_ai_panel {
+                340.0
+            } else {
+                0.0
+            },
+        );
+        let anim_pages = self.pages_drawer_spring.step(dt);
+        let anim_ai = self.ai_drawer_spring.step(dt);
+        if anim_pages || anim_ai || self.pdf_import_status.is_some() || self.ai_state.is_busy {
+            ctx.request_repaint();
+        }
+
         if self.dirty && self.last_mutation.elapsed() >= Duration::from_millis(500) {
             if let Err(e) = save_workspace(&self.workspace) {
                 self.set_toast(format!("Auto-save error: {e}"));
@@ -1137,7 +1376,7 @@ impl eframe::App for OmninotesApp {
                         {
                             if let Ok(meta) = std::fs::metadata(&path) {
                                 if meta.len() > MAX_BACKUP_BYTES as u64 {
-                                    self.set_toast("Backup file exceeds 50 MB safety cap");
+                                    self.set_toast("Backup file exceeds 512 MB safety cap");
                                     return;
                                 }
                             }
@@ -1165,187 +1404,34 @@ impl eframe::App for OmninotesApp {
                 }
             }
             AppScreen::Editor => {
+                let ui_theme = self.workspace.settings.ui_theme;
+                let view_mode = self.workspace.settings.view_mode;
+
                 if !self.is_focus_mode {
                     let page_id = self.active_page().id.clone();
                     let can_undo = self.history.can_undo(&page_id);
                     let can_redo = self.history.can_redo(&page_id);
-                    let auto_snap = self.workspace.settings.auto_snap_shapes;
-                    let scribble_erase = self.workspace.settings.scribble_to_erase;
-                    let view_mode = self.workspace.settings.view_mode;
 
                     let mut page_clone = self.active_page().clone();
-                    let mut quick_colors = self.workspace.settings.quick_colors;
-                    let quick_sizes = self.workspace.settings.quick_sizes;
-                    let tb_act = show_studio_toolbar(
+                    let hdr_act = show_top_header(
                         ctx,
                         &self.workspace.notebooks,
                         &self.workspace.open_notebook_tabs,
                         &self.workspace.active_notebook_id,
                         &mut page_clone,
-                        &mut self.style,
-                        self.shape_kind,
-                        self.canvas_state.laser_trail_mode,
-                        &mut quick_colors,
-                        &quick_sizes,
-                        &self.workspace.custom_elements,
                         can_undo,
                         can_redo,
-                        auto_snap,
-                        scribble_erase,
                         self.read_only_mode,
-                        self.canvas_state.ruler_enabled,
-                        self.canvas_state.zoom_window_open,
                         view_mode,
-                        self.show_sidebar,
+                        ui_theme,
                         self.show_pages_panel,
-                        self.show_layers,
                         self.show_ai_panel,
                     );
-                    if quick_colors != self.workspace.settings.quick_colors {
-                        self.workspace.settings.quick_colors = quick_colors;
-                        self.mark_dirty();
-                    }
                     if page_clone.title != self.active_page().title {
                         *self.active_page_mut() = page_clone;
                         self.mark_dirty();
                     }
-
-                    match tb_act {
-                        ToolbarAction::None => {}
-                        ToolbarAction::GoLibrary => self.screen = AppScreen::Library,
-                        ToolbarAction::SwitchTab(id) => self.try_open_notebook(id, None),
-                        ToolbarAction::CloseTab(id) => {
-                            if self.workspace.open_notebook_tabs.len() > 1 {
-                                self.workspace.open_notebook_tabs.retain(|t| t != &id);
-                                if self.workspace.active_notebook_id == id {
-                                    let next = self.workspace.open_notebook_tabs[0].clone();
-                                    self.workspace.active_notebook_id = next;
-                                    self.sync_default_ink_for_page();
-                                }
-                                self.mark_dirty();
-                            }
-                        }
-                        ToolbarAction::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
-                        ToolbarAction::TogglePagesPanel => {
-                            self.show_pages_panel = !self.show_pages_panel;
-                        }
-                        ToolbarAction::OpenAddPageModal => self.open_add_page_modal(),
-                        ToolbarAction::Undo => self.do_undo(),
-                        ToolbarAction::Redo => self.do_redo(),
-                        ToolbarAction::SelectTool(pen) => self.select_tool(pen),
-                        ToolbarAction::SelectShapeKind(kind) => self.shape_kind = kind,
-                        ToolbarAction::ToggleLaserTrail => {
-                            self.canvas_state.laser_trail_mode =
-                                !self.canvas_state.laser_trail_mode;
-                        }
-                        ToolbarAction::ToggleTapeAll(reveal) => {
-                            let before = PageContentState::capture(self.active_page());
-                            let page = self.active_page_mut();
-                            for t in &mut page.tape_strips {
-                                t.revealed = reveal;
-                            }
-                            page.touch();
-                            let pid = page.id.clone();
-                            self.history.push(&pid, before);
-                            self.mark_dirty();
-                        }
-                        ToolbarAction::AddSticker(kind) => self.add_sticker_to_page(kind),
-                        ToolbarAction::StampCustomElement(id) => self.stamp_custom_element(&id),
-                        ToolbarAction::DeleteCustomElement(id) => {
-                            self.workspace.custom_elements.retain(|e| e.id != id);
-                            self.mark_dirty();
-                        }
-                        ToolbarAction::InsertImage => self.insert_image_onto_page(),
-                        ToolbarAction::ImportPdf => self.import_pdf_into_current_notebook(),
-                        ToolbarAction::ToggleAutoSnap => {
-                            self.workspace.settings.auto_snap_shapes =
-                                !self.workspace.settings.auto_snap_shapes;
-                            self.mark_dirty();
-                        }
-                        ToolbarAction::ToggleScribbleErase => {
-                            self.workspace.settings.scribble_to_erase =
-                                !self.workspace.settings.scribble_to_erase;
-                            self.mark_dirty();
-                        }
-                        ToolbarAction::ToggleReadOnly => {
-                            self.read_only_mode = !self.read_only_mode;
-                        }
-                        ToolbarAction::ToggleRuler => {
-                            self.canvas_state.ruler_enabled = !self.canvas_state.ruler_enabled;
-                        }
-                        ToolbarAction::ToggleZoomWindow => {
-                            self.canvas_state.zoom_window_open =
-                                !self.canvas_state.zoom_window_open;
-                        }
-                        ToolbarAction::ToggleViewMode => {
-                            self.workspace.settings.view_mode =
-                                match self.workspace.settings.view_mode {
-                                    ViewMode::Classic => ViewMode::Infinite,
-                                    ViewMode::Infinite => ViewMode::Classic,
-                                };
-                            self.canvas_state.reset_view();
-                            self.mark_dirty();
-                        }
-                        ToolbarAction::SetPattern(pat) => {
-                            let p = self.active_page_mut();
-                            p.pattern = pat;
-                            p.touch();
-                            self.mark_dirty();
-                        }
-                        ToolbarAction::SetTheme(th) => {
-                            let p = self.active_page_mut();
-                            p.theme = th;
-                            p.touch();
-                            self.sync_default_ink_for_page();
-                            self.mark_dirty();
-                        }
-                        ToolbarAction::ToggleFlashcards => {
-                            let next = !self.flashcards_state.is_open;
-                            self.close_major_modals();
-                            self.flashcards_state.is_open = next;
-                        }
-                        ToolbarAction::ToggleLayers => self.show_layers = !self.show_layers,
-                        ToolbarAction::ToggleTimeLapse => {
-                            self.timelapse_state.is_open = !self.timelapse_state.is_open;
-                            if self.timelapse_state.is_open {
-                                self.timelapse_state.progress = 0.01;
-                                self.timelapse_state.is_playing = true;
-                            } else {
-                                self.timelapse_state.progress = 1.0;
-                                self.timelapse_state.is_playing = false;
-                            }
-                        }
-                        ToolbarAction::ToggleHistory => {
-                            let next = !self.show_history_modal;
-                            self.close_major_modals();
-                            self.show_history_modal = next;
-                        }
-                        ToolbarAction::ExportPdf => self.export_pdf_dialog(),
-                        ToolbarAction::ExportSvg => self.export_svg_dialog(),
-                        ToolbarAction::ExportPng => self.export_png_dialog(),
-                        ToolbarAction::ExportMarkdown => self.export_markdown_dialog(),
-                        ToolbarAction::ToggleMcp => {
-                            let next = !self.mcp_modal.is_open;
-                            self.close_major_modals();
-                            self.mcp_modal.is_open = next;
-                        }
-                        ToolbarAction::ToggleAiSplit => {
-                            self.show_ai_panel = !self.show_ai_panel;
-                            if self.show_ai_panel && self.ai_state.ollama_connected.is_none() {
-                                self.ollama.check_models(
-                                    &self.workspace.settings.ollama_host,
-                                    self.workspace.settings.allow_remote_ollama,
-                                );
-                            }
-                        }
-                        ToolbarAction::OpenCommandPalette => {
-                            self.cmd_palette.is_open = true;
-                            self.cmd_palette.query.clear();
-                        }
-                        ToolbarAction::ToggleFocusMode => {
-                            self.is_focus_mode = !self.is_focus_mode;
-                        }
-                    }
+                    self.handle_toolbar_action(hdr_act);
 
                     // Notebooks & Sections Sidebar
                     if self.show_sidebar {
@@ -1396,14 +1482,16 @@ impl eframe::App for OmninotesApp {
                         }
                     }
 
-                    // GoodNotes-style Pages Thumbnail & Outline Drawer
-                    if self.show_pages_panel {
+                    // Spring-animated Pages Thumbnail & Outline Drawer
+                    let pages_w = self.pages_drawer_spring.value;
+                    if pages_w >= 8.0 {
                         let (pages_snapshot, active_idx) = {
                             let sec = self.active_nb().active_section();
                             (sec.pages.clone(), sec.active_page_index)
                         };
                         let pg_act = show_pages_panel(
                             ctx,
+                            pages_w,
                             &pages_snapshot,
                             active_idx,
                             &mut self.pages_state,
@@ -1491,13 +1579,15 @@ impl eframe::App for OmninotesApp {
                         }
                     }
 
-                    // AI Second Brain Slide-over
-                    if self.show_ai_panel {
+                    // Spring-animated AI Second Brain Slide-over
+                    let ai_w = self.ai_drawer_spring.value;
+                    if ai_w >= 8.0 {
                         let mut page_clone = self.active_page().clone();
                         let mut host = self.workspace.settings.ollama_host.clone();
                         let mut allow_remote = self.workspace.settings.allow_remote_ollama;
                         let ai_act = show_ai_panel(
                             ctx,
+                            ai_w,
                             &mut page_clone,
                             &mut host,
                             &mut allow_remote,
@@ -1571,108 +1661,197 @@ impl eframe::App for OmninotesApp {
                             AiPanelAction::Close => self.show_ai_panel = false,
                         }
                     }
+                }
 
-                    // Bottom Page Navigator & Status Bar
-                    egui::TopBottomPanel::bottom("page_navigator_bar")
-                        .frame(
-                            egui::Frame::new()
-                                .fill(ctx.style().visuals.panel_fill)
-                                .stroke(ctx.style().visuals.widgets.noninteractive.bg_stroke)
-                                .inner_margin(Margin::symmetric(12, 5)),
-                        )
-                        .show(ctx, |ui| {
-                            let sec = self.active_nb().active_section().clone();
-                            let active_idx = sec.active_page_index;
-                            let has_pdf = self
-                                .active_page()
-                                .pdf_backing
+                // Canvas rect remaining after header + open side drawers
+                let canvas_rect = ctx.available_rect();
+                let mut overlay_hovered = false;
+
+                if !self.is_focus_mode {
+                    let page_snapshot = self.active_page().clone();
+                    let mut quick_colors = self.workspace.settings.quick_colors;
+                    let quick_sizes = self.workspace.settings.quick_sizes;
+                    let (cap_act, cap_hovered) = show_floating_tool_capsule(
+                        ctx,
+                        ui_theme,
+                        canvas_rect,
+                        self.canvas_state.zoom_window_open,
+                        &page_snapshot,
+                        &mut self.style,
+                        self.shape_kind,
+                        self.canvas_state.laser_trail_mode,
+                        self.workspace.settings.auto_snap_shapes,
+                        self.workspace.settings.scribble_to_erase,
+                        self.read_only_mode,
+                        self.canvas_state.ruler_enabled,
+                        &mut quick_colors,
+                        &quick_sizes,
+                        &self.workspace.custom_elements,
+                        &mut self.toolbar_state,
+                    );
+                    overlay_hovered |= cap_hovered;
+                    if quick_colors != self.workspace.settings.quick_colors {
+                        self.workspace.settings.quick_colors = quick_colors;
+                        self.mark_dirty();
+                    }
+                    self.handle_toolbar_action(cap_act);
+
+                    // Calm floating bottom-left & bottom-right corner pills
+                    let (cap_bg, cap_border) = capsule_colors(ui_theme);
+                    let pill_lift = if canvas_rect.width() < 860.0 { 78.0 } else { 18.0 };
+                    let (page_idx, page_count, stroke_count, has_pdf) = {
+                        let sec = self.active_nb().active_section();
+                        let cur = &sec.pages[sec.active_page_index.min(sec.pages.len() - 1)];
+                        (
+                            sec.active_page_index,
+                            sec.pages.len(),
+                            cur.strokes.len(),
+                            cur.pdf_backing
                                 .as_ref()
-                                .is_some_and(|p| !p.extracted_text.is_empty());
+                                .is_some_and(|p| !p.extracted_text.is_empty()),
+                        )
+                    };
 
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(active_idx > 0, egui::Button::new("< Prev"))
-                                    .clicked()
-                                {
-                                    self.active_nb_mut().active_section_mut().active_page_index -=
-                                        1;
-                                    self.sync_default_ink_for_page();
-                                }
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Page {} of {}  •  {}",
-                                        active_idx + 1,
-                                        sec.pages.len(),
-                                        self.active_page().pattern.label()
-                                    ))
-                                    .size(12.0),
-                                );
-                                if ui
-                                    .add_enabled(
-                                        active_idx + 1 < sec.pages.len(),
-                                        egui::Button::new("Next >"),
-                                    )
-                                    .clicked()
-                                {
-                                    self.active_nb_mut().active_section_mut().active_page_index +=
-                                        1;
-                                    self.sync_default_ink_for_page();
-                                }
-
-                                if has_pdf
-                                    && ui
-                                        .selectable_label(
-                                            self.canvas_state.show_pdf_text,
-                                            "PDF Text",
-                                        )
-                                        .clicked()
-                                {
-                                    self.canvas_state.show_pdf_text =
-                                        !self.canvas_state.show_pdf_text;
-                                }
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("Reset").clicked() {
-                                            self.canvas_state.reset_view();
+                    let left_pill = egui::Area::new(egui::Id::new("corner_page_pill"))
+                        .fixed_pos(egui::pos2(
+                            canvas_rect.left() + 14.0,
+                            canvas_rect.bottom() - pill_lift - 32.0,
+                        ))
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(cap_bg)
+                                .stroke(Stroke::new(1.0_f32, cap_border))
+                                .corner_radius(CornerRadius::same(16))
+                                .inner_margin(Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(page_idx > 0, egui::Button::new("<"))
+                                            .clicked()
+                                        {
+                                            self.active_nb_mut()
+                                                .active_section_mut()
+                                                .active_page_index -= 1;
+                                            self.sync_default_ink_for_page();
                                         }
-                                        if ui.small_button("+").clicked() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} / {}  •  {} strokes",
+                                                page_idx + 1,
+                                                page_count,
+                                                stroke_count
+                                            ))
+                                            .size(11.5),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                page_idx + 1 < page_count,
+                                                egui::Button::new(">"),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.active_nb_mut()
+                                                .active_section_mut()
+                                                .active_page_index += 1;
+                                            self.sync_default_ink_for_page();
+                                        }
+                                        if has_pdf
+                                            && ui
+                                                .selectable_label(
+                                                    self.canvas_state.show_pdf_text,
+                                                    "PDF Text",
+                                                )
+                                                .clicked()
+                                        {
+                                            self.canvas_state.show_pdf_text =
+                                                !self.canvas_state.show_pdf_text;
+                                        }
+                                    });
+                                });
+                        });
+                    if left_pill.response.hovered() {
+                        overlay_hovered = true;
+                    }
+
+                    let right_pill_w = 136.0_f32;
+                    let right_pill = egui::Area::new(egui::Id::new("corner_zoom_pill"))
+                        .fixed_pos(egui::pos2(
+                            (canvas_rect.right() - right_pill_w - 14.0).max(canvas_rect.left() + 180.0),
+                            canvas_rect.bottom() - pill_lift - 32.0,
+                        ))
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(cap_bg)
+                                .stroke(Stroke::new(1.0_f32, cap_border))
+                                .corner_radius(CornerRadius::same(16))
+                                .inner_margin(Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("-").clicked() {
                                             self.canvas_state.zoom =
-                                                (self.canvas_state.zoom + 0.1).min(3.5);
+                                                (self.canvas_state.zoom - 0.1).max(0.25);
                                         }
                                         ui.label(
                                             RichText::new(format!(
                                                 "{:.0}%",
                                                 self.canvas_state.zoom * 100.0
                                             ))
-                                            .size(12.0),
+                                            .size(11.5),
                                         );
-                                        if ui.small_button("-").clicked() {
+                                        if ui.small_button("+").clicked() {
                                             self.canvas_state.zoom =
-                                                (self.canvas_state.zoom - 0.1).max(0.25);
+                                                (self.canvas_state.zoom + 0.1).min(3.5);
                                         }
-                                        ui.separator();
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}  •  {} strokes",
-                                                self.canvas_state.last_pointer_info,
-                                                self.active_page().strokes.len()
-                                            ))
-                                            .size(11.5)
-                                            .weak(),
-                                        );
-                                    },
-                                );
-                            });
+                                        if ui.small_button("Reset").clicked() {
+                                            self.canvas_state.reset_view();
+                                        }
+                                    });
+                                });
                         });
+                    if right_pill.response.hovered() {
+                        overlay_hovered = true;
+                    }
+                } else {
+                    // Focus mode exit pill (bottom-right)
+                    let (cap_bg, cap_border) = capsule_colors(ui_theme);
+                    let exit_pill = egui::Area::new(egui::Id::new("focus_exit_pill"))
+                        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(cap_bg)
+                                .stroke(Stroke::new(1.0_f32, cap_border))
+                                .corner_radius(CornerRadius::same(16))
+                                .inner_margin(Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    if ui.button("Exit Focus (F11)").clicked() {
+                                        self.is_focus_mode = false;
+                                    }
+                                });
+                        });
+                    if exit_pill.response.hovered() {
+                        overlay_hovered = true;
+                    }
+                }
+
+                // Close active toolbar popover when the user clicks directly onto the canvas
+                if !overlay_hovered
+                    && self.toolbar_state.open_popover.is_some()
+                    && ctx.input(|i| i.pointer.primary_pressed())
+                {
+                    if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                        if canvas_rect.contains(p) {
+                            self.toolbar_state.close_popover();
+                        }
+                    }
                 }
 
                 // Main Stylus Canvas
-                let modal_open = self.any_modal_open();
+                let modal_open = self.any_modal_open() || overlay_hovered || self.pdf_import_status.is_some();
                 let scribble_erase = self.workspace.settings.scribble_to_erase;
                 let auto_snap = self.workspace.settings.auto_snap_shapes;
-                let view_mode = self.workspace.settings.view_mode;
                 let read_only = self.read_only_mode;
 
                 egui::CentralPanel::default()
@@ -1901,7 +2080,7 @@ impl eframe::App for OmninotesApp {
             CommandEntry { id: "toggle_ruler", label: "Toggle Precision Straightedge Ruler", category: "Tools", shortcut: "" },
             CommandEntry { id: "toggle_zoom_box", label: "Toggle Precision Zoom Writing Box", category: "Tools", shortcut: "Ctrl+Shift+M" },
             CommandEntry { id: "toggle_read_only", label: "Toggle Read-Only Annotation Lock", category: "View", shortcut: "" },
-            CommandEntry { id: "toggle_ai", label: "Toggle AI Second Brain (Ollama)", category: "AI", shortcut: "" },
+            CommandEntry { id: "toggle_ai", label: "Toggle Local AI Assistant", category: "AI", shortcut: "" },
             CommandEntry { id: "toggle_mcp", label: "Open Model Context Protocol Hub", category: "Tools", shortcut: "" },
             CommandEntry { id: "toggle_layers", label: "Toggle Canvas Layers", category: "Canvas", shortcut: "" },
             CommandEntry { id: "toggle_timelapse", label: "Stroke Time-Lapse Replay", category: "Canvas", shortcut: "" },
@@ -1912,7 +2091,7 @@ impl eframe::App for OmninotesApp {
             CommandEntry { id: "export_md", label: "Export Current Page as Markdown", category: "Export", shortcut: "" },
             CommandEntry { id: "import_pdf", label: "Import PDF Document Pages", category: "Import", shortcut: "" },
             CommandEntry { id: "toggle_focus", label: "Toggle Distraction-Free Focus Mode", category: "View", shortcut: "F11" },
-            CommandEntry { id: "toggle_theme", label: "Toggle Dark / Light Studio Theme", category: "View", shortcut: "" },
+            CommandEntry { id: "toggle_theme", label: "Toggle Paper / Ink Theme", category: "View", shortcut: "" },
             CommandEntry { id: "reset_zoom", label: "Reset Canvas Zoom & Pan", category: "View", shortcut: "Ctrl+0" },
             CommandEntry { id: "clear_page", label: "Clear All Ink & Blocks on Page", category: "Page", shortcut: "" },
             CommandEntry { id: "library", label: "Back to Notebook Library Shelf", category: "Navigation", shortcut: "" },
@@ -1921,22 +2100,57 @@ impl eframe::App for OmninotesApp {
             self.execute_command(cmd_id);
         }
 
-        // Toast Notification Pill (bottom-center above navigator bar, single-line)
+        // PDF Book Import Progress Modal
+        if let Some((cur, tot, ref fname)) = self.pdf_import_status {
+            egui::Area::new(egui::Id::new("pdf_import_progress_modal"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(ctx.style().visuals.window_fill)
+                        .stroke(Stroke::new(1.0_f32, ACCENT))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(18))
+                        .show(ui, |ui| {
+                            ui.set_min_width(300.0);
+                            ui.label(RichText::new("Importing PDF Book").strong().size(14.5));
+                            ui.label(RichText::new(fname).size(12.0).weak());
+                            ui.add_space(8.0);
+                            let frac = if tot > 0 {
+                                (cur as f32 / tot as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            ui.add(egui::ProgressBar::new(frac).animate(true).show_percentage());
+                            let status = if tot > 0 {
+                                format!("Parsing page {cur} of {tot}...")
+                            } else {
+                                "Opening PDF document...".to_string()
+                            };
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(status).size(11.5).weak());
+                        });
+                });
+        }
+
+        // Toast Notification Pill (top-center below header bar, never collides with capsule popovers)
         if let Some((msg, since)) = &self.toast {
             if since.elapsed() < Duration::from_secs(3) {
                 let text = msg.clone();
                 egui::Area::new(egui::Id::new("omninotes_toast"))
-                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -44.0))
+                    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 54.0))
+                    .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
+                        let (toast_bg, toast_border) = capsule_colors(self.workspace.settings.ui_theme);
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(20, 24, 38))
-                            .stroke(Stroke::new(1.0_f32, ACCENT))
-                            .corner_radius(CornerRadius::same(18))
-                            .inner_margin(Margin::symmetric(16, 7))
+                            .fill(toast_bg)
+                            .stroke(Stroke::new(1.0_f32, toast_border))
+                            .corner_radius(CornerRadius::same(14))
+                            .inner_margin(Margin::symmetric(14, 6))
                             .show(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(text).color(Color32::WHITE).size(12.5),
+                                        RichText::new(text).color(ui.visuals().text_color()).size(12.5),
                                     )
                                     .extend(),
                                 );
