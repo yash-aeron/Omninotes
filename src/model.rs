@@ -563,6 +563,15 @@ pub struct PageSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PageGroup {
+    pub id: String,
+    pub name: String,
+    pub color: [u8; 4],
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Page {
     pub id: String,
     pub title: String,
@@ -590,6 +599,8 @@ pub struct Page {
     pub pinned: bool,
     #[serde(default)]
     pub snapshots: Vec<PageSnapshot>,
+    #[serde(default)]
+    pub group_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -617,6 +628,7 @@ impl Page {
             tags: Vec::new(),
             pinned: false,
             snapshots: Vec::new(),
+            group_id: None,
             created_at: now,
             updated_at: now,
         }
@@ -640,6 +652,8 @@ pub struct Section {
     pub title: String,
     pub pages: Vec<Page>,
     pub active_page_index: usize,
+    #[serde(default)]
+    pub page_groups: Vec<PageGroup>,
 }
 
 impl Section {
@@ -649,6 +663,7 @@ impl Section {
             title: title.into(),
             pages: vec![first_page],
             active_page_index: 0,
+            page_groups: Vec::new(),
         }
     }
 }
@@ -755,6 +770,8 @@ pub struct AppSettings {
     pub auto_snap_shapes: bool,
     #[serde(default = "default_true")]
     pub scribble_to_erase: bool,
+    #[serde(default)]
+    pub stroke_eraser_mode: bool,
     pub palm_rejection: bool,
     pub ollama_host: String,
     #[serde(default)]
@@ -774,6 +791,7 @@ impl Default for AppSettings {
             ui_theme: UiTheme::Light,
             auto_snap_shapes: true,
             scribble_to_erase: true,
+            stroke_eraser_mode: false,
             palm_rejection: true,
             ollama_host: "http://localhost:11434".to_string(),
             allow_remote_ollama: false,
@@ -870,6 +888,11 @@ impl WorkspaceData {
                     sec.active_page_index = sec.pages.len() - 1;
                 }
                 for page in &mut sec.pages {
+                    if let Some(ref gid) = page.group_id {
+                        if !sec.page_groups.iter().any(|g| &g.id == gid) {
+                            page.group_id = None;
+                        }
+                    }
                     page.width = if page.width.is_finite() {
                         page.width.clamp(200.0, 2400.0)
                     } else {

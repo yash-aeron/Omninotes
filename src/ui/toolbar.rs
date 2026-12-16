@@ -5,72 +5,37 @@ use crate::model::{
     StrokeStyle, UiTheme, ViewMode,
 };
 use crate::ui::icons::{draw_tool_icon, ToolIcon};
-use crate::ui::motion::{ease_out_cubic, Spring};
+use crate::ui::motion::Spring;
 use crate::ui::theme::{
-    accent_for, accent_soft_for, capsule_colors, to_color32, ACCENT, DANGER, INK_PALETTE, WARN,
+    accent_for, accent_soft_for, capsule_colors, to_color32, ACCENT, DANGER, INK_PALETTE,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CapsuleGroup {
-    Pen,
-    Highlight,
-    Eraser,
-    Lasso,
-    Insert,
-    Study,
-    Hand,
-}
-
-impl CapsuleGroup {
-    pub fn index(self) -> usize {
-        match self {
-            CapsuleGroup::Pen => 0,
-            CapsuleGroup::Highlight => 1,
-            CapsuleGroup::Eraser => 2,
-            CapsuleGroup::Lasso => 3,
-            CapsuleGroup::Insert => 4,
-            CapsuleGroup::Study => 5,
-            CapsuleGroup::Hand => 6,
-        }
-    }
-
-    pub fn from_pen(pen: PenType) -> Self {
-        match pen {
-            PenType::Ballpoint | PenType::Fountain | PenType::Calligraphy | PenType::Brush => {
-                CapsuleGroup::Pen
-            }
-            PenType::Highlighter => CapsuleGroup::Highlight,
-            PenType::Eraser => CapsuleGroup::Eraser,
-            PenType::Lasso => CapsuleGroup::Lasso,
-            PenType::Shape | PenType::Text | PenType::Code => CapsuleGroup::Insert,
-            PenType::Tape | PenType::Laser => CapsuleGroup::Study,
-            PenType::Pan => CapsuleGroup::Hand,
-        }
-    }
-}
-
 pub struct ToolbarUiState {
-    pub open_popover: Option<CapsuleGroup>,
-    pub popover_spring: Spring,
+    pub show_sub_toolbar: bool,
+    pub show_color_wheel: bool,
+    pub show_pen_settings: bool,
     pub pill_x_spring: Spring,
-    pub last_group: CapsuleGroup,
+    pub last_tool_slot: usize,
+    pub last_sub_width: f32,
 }
 
 impl Default for ToolbarUiState {
     fn default() -> Self {
         Self {
-            open_popover: None,
-            popover_spring: Spring::snappy(0.0),
-            pill_x_spring: Spring::snappy(0.0),
-            last_group: CapsuleGroup::Pen,
+            show_sub_toolbar: true,
+            show_color_wheel: false,
+            show_pen_settings: false,
+            pill_x_spring: Spring::snappy(1.0),
+            last_tool_slot: 1,
+            last_sub_width: 632.0,
         }
     }
 }
 
 impl ToolbarUiState {
     pub fn close_popover(&mut self) {
-        self.open_popover = None;
-        self.popover_spring.set_target(0.0);
+        self.show_color_wheel = false;
+        self.show_pen_settings = false;
     }
 }
 
@@ -96,6 +61,7 @@ pub enum ToolbarAction {
     ClearPage,
     ToggleAutoSnap,
     ToggleScribbleErase,
+    ToggleStrokeEraser,
     ToggleReadOnly,
     ToggleRuler,
     ToggleZoomWindow,
@@ -117,29 +83,77 @@ pub enum ToolbarAction {
     ToggleFocusMode,
 }
 
-fn header_pill(
+fn icon_btn(
     ui: &mut egui::Ui,
+    icon: ToolIcon,
     active: bool,
-    theme: UiTheme,
-    label: &str,
+    ui_theme: UiTheme,
+    size: Vec2,
     tooltip: &str,
 ) -> egui::Response {
-    let text_col = if active {
-        accent_for(theme)
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let fg = if active {
+        accent_for(ui_theme)
     } else {
         ui.visuals().text_color()
     };
-    let mut btn = egui::Button::new(RichText::new(label).size(12.5).color(text_col))
-        .corner_radius(CornerRadius::same(6));
     if active {
-        btn = btn.fill(accent_soft_for(theme));
-    } else {
-        btn = btn.frame(false);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), accent_soft_for(ui_theme));
+    } else if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(150, 145, 135, 34),
+        );
     }
-    ui.add(btn).on_hover_text(tooltip)
+    draw_tool_icon(ui.painter(), rect.center(), icon, fg);
+    resp.on_hover_text(tooltip)
 }
 
-/// Unified 2-row editorial header: Document bar + centered Stylus Tool Strip (zero bottom overlay).
+fn draw_swatch_row(
+    ui: &mut egui::Ui,
+    colors: &mut [[u8; 4]],
+    active_color: &mut [u8; 4],
+    allow_save_on_right_click: bool,
+) {
+    for (slot_i, slot) in colors.iter_mut().enumerate() {
+        let col = to_color32(*slot);
+        let selected = *active_color == *slot;
+        let (dot_r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+        ui.painter().circle_filled(dot_r.center(), 7.5, col);
+        ui.painter().circle_stroke(
+            dot_r.center(),
+            7.5,
+            Stroke::new(0.8_f32, Color32::from_gray(145)),
+        );
+        if selected {
+            ui.painter().circle_stroke(
+                dot_r.center(),
+                9.5,
+                Stroke::new(2.0_f32, ACCENT),
+            );
+        }
+        let resp = if allow_save_on_right_click {
+            resp.on_hover_text(format!(
+                "Color slot {} (Left-click: use, Right-click: save current color)",
+                slot_i + 1
+            ))
+        } else {
+            resp
+        };
+        if resp.clicked() {
+            *active_color = *slot;
+        }
+        if allow_save_on_right_click && resp.secondary_clicked() {
+            *slot = *active_color;
+        }
+    }
+}
+
+/// Clutter-free Goodnotes-style editor header + horizontal contextual sub-toolbars + Color Wheel.
+/// Returns `(ToolbarAction, overlay_rects)` where `overlay_rects` covers every floating pill/popover
+/// so canvas pointer events never steal drags inside HSV color wheels or sliders.
 #[allow(clippy::too_many_arguments)]
 pub fn show_editor_header(
     ctx: &egui::Context,
@@ -153,44 +167,49 @@ pub fn show_editor_header(
     laser_trail_mode: bool,
     auto_snap_shapes: bool,
     scribble_to_erase: bool,
+    stroke_eraser_mode: bool,
     read_only_mode: bool,
     ruler_enabled: bool,
     zoom_window_open: bool,
     view_mode: ViewMode,
-    can_undo: bool,
-    can_redo: bool,
     show_pages: bool,
     show_ai: bool,
     quick_colors: &mut [[u8; 4]; 3],
     quick_sizes: &[f32; 3],
     custom_elements: &[CustomElement],
     state: &mut ToolbarUiState,
-) -> (ToolbarAction, bool) {
+) -> (ToolbarAction, Vec<Rect>) {
     let mut action = ToolbarAction::None;
-    let active_group = CapsuleGroup::from_pen(style.pen_type);
-    if active_group != state.last_group {
-        state.last_group = active_group;
-        state.pill_x_spring.set_target(active_group.index() as f32);
+    let mut overlay_rects: Vec<Rect> = Vec::new();
+
+    // Map active PenType cleanly to the 9-button primary center strip
+    let active_slot = match style.pen_type {
+        PenType::Lasso => 0,
+        PenType::Ballpoint
+        | PenType::Fountain
+        | PenType::Calligraphy
+        | PenType::Brush
+        | PenType::Highlighter => 1,
+        PenType::Eraser => 2,
+        PenType::Text | PenType::Code => 3,
+        PenType::Shape => 5,
+        PenType::Tape => 6,
+        PenType::Laser => 7,
+        PenType::Pan => 8,
+    };
+    if active_slot != state.last_tool_slot {
+        state.last_tool_slot = active_slot;
+        state.pill_x_spring.set_target(active_slot as f32);
+        state.close_popover();
+        if matches!(active_slot, 1 | 2 | 5) {
+            state.show_sub_toolbar = true;
+        }
     }
 
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
-    let mut animating = state.pill_x_spring.step(dt);
-    animating |= state.popover_spring.step(dt);
-    if animating {
+    if state.pill_x_spring.step(dt) {
         ctx.request_repaint();
     }
-
-    let slot_w = 52.0_f32;
-    let slot_gap = 4.0_f32;
-    let tools = [
-        (CapsuleGroup::Pen, ToolIcon::Pen, "Pen", PenType::Fountain),
-        (CapsuleGroup::Highlight, ToolIcon::Highlighter, "Mark", PenType::Highlighter),
-        (CapsuleGroup::Eraser, ToolIcon::Eraser, "Erase", PenType::Eraser),
-        (CapsuleGroup::Lasso, ToolIcon::Lasso, "Lasso", PenType::Lasso),
-        (CapsuleGroup::Insert, ToolIcon::Insert, "Insert", PenType::Shape),
-        (CapsuleGroup::Study, ToolIcon::Study, "Study", PenType::Tape),
-        (CapsuleGroup::Hand, ToolIcon::Hand, "Hand", PenType::Pan),
-    ];
 
     let mut strip_center_x = ctx.screen_rect().center().x;
 
@@ -199,64 +218,62 @@ pub fn show_editor_header(
             egui::Frame::new()
                 .fill(ctx.style().visuals.panel_fill)
                 .stroke(ctx.style().visuals.widgets.noninteractive.bg_stroke)
-                .inner_margin(Margin::symmetric(12, 6)),
+                .inner_margin(Margin::symmetric(12, 4)),
         )
         .show(ctx, |ui| {
-            // Row 1: Library, Pages, Notebook Tabs, Page Title, + Page, Actions
+            // Row 1: Compact browser-style Home + Notebook Tabs + New Page
             ui.horizontal(|ui| {
-                if ui
-                    .add(egui::Button::new(RichText::new("< Library").size(12.5)).frame(false))
-                    .on_hover_text("Notebook Shelf")
-                    .clicked()
+                if icon_btn(
+                    ui,
+                    ToolIcon::Home,
+                    false,
+                    ui_theme,
+                    Vec2::new(28.0, 24.0),
+                    "Library Shelf",
+                )
+                .clicked()
                 {
                     action = ToolbarAction::GoLibrary;
                 }
 
-                if header_pill(ui, show_pages, ui_theme, "Pages", "Toggle Pages Drawer (Ctrl+P)").clicked()
-                {
-                    action = ToolbarAction::TogglePagesPanel;
-                }
-
-                // Compact multi-tab notebook pills
-                if open_tabs.len() > 1 {
-                    ui.separator();
-                    for tab_id in open_tabs.iter().take(4) {
-                        if let Some(nb) = notebooks.iter().find(|n| &n.id == tab_id) {
-                            let is_active = tab_id == active_nb_id;
-                            let fill = if is_active {
-                                accent_soft_for(ui_theme)
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let text_col = if is_active {
-                                accent_for(ui_theme)
-                            } else {
-                                ui.visuals().text_color()
-                            };
-                            egui::Frame::new()
-                                .fill(fill)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(7, 2))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        let tab_label = if nb.title.chars().count() > 14 {
-                                            let short: String = nb.title.chars().take(13).collect();
-                                            format!("{short}…")
-                                        } else {
-                                            nb.title.clone()
-                                        };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(tab_label).size(12.0).color(text_col),
-                                                )
-                                                .frame(false),
+                for tab_id in open_tabs.iter().take(5) {
+                    if let Some(nb) = notebooks.iter().find(|n| &n.id == tab_id) {
+                        let is_active = tab_id == active_nb_id;
+                        let fill = if is_active {
+                            accent_soft_for(ui_theme)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let text_col = if is_active {
+                            accent_for(ui_theme)
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        egui::Frame::new()
+                            .fill(fill)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let tab_label = if nb.title.chars().count() > 18 {
+                                        let short: String = nb.title.chars().take(17).collect();
+                                        format!("{short}...")
+                                    } else {
+                                        nb.title.clone()
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(tab_label).size(12.0).color(text_col),
                                             )
-                                            .clicked()
-                                        {
-                                            action = ToolbarAction::SwitchTab(nb.id.clone());
-                                        }
-                                        if ui
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = ToolbarAction::SwitchTab(nb.id.clone());
+                                    }
+                                    if open_tabs.len() > 1
+                                        && ui
                                             .add(
                                                 egui::Button::new(
                                                     RichText::new("x").size(10.5).color(text_col),
@@ -264,273 +281,137 @@ pub fn show_editor_header(
                                                 .frame(false),
                                             )
                                             .clicked()
-                                        {
-                                            action = ToolbarAction::CloseTab(nb.id.clone());
-                                        }
-                                    });
+                                    {
+                                        action = ToolbarAction::CloseTab(nb.id.clone());
+                                    }
                                 });
-                        }
+                            });
                     }
-                }
-
-                ui.separator();
-
-                let title_resp = ui.add(
-                    egui::TextEdit::singleline(&mut page.title)
-                        .frame(false)
-                        .desired_width(140.0)
-                        .hint_text("Untitled Note"),
-                );
-                if title_resp.changed() {
-                    page.touch();
-                }
-
-                ui.separator();
-
-                if ui
-                    .add(egui::Button::new(RichText::new("+ Page").size(12.5)).frame(false))
-                    .on_hover_text("Add Page with Template (Ctrl+Shift+N)")
-                    .clicked()
-                {
-                    action = ToolbarAction::OpenAddPageModal;
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Organized overflow Menu keeps secondary actions uncluttered
-                    ui.menu_button("Menu", |ui| {
-                        ui.label(RichText::new("Workspace & Panels").strong().size(11.5));
-                        if ui.button("Notebooks & Sections (Ctrl+B)").clicked() {
-                            action = ToolbarAction::ToggleSidebar;
-                            ui.close_menu();
-                        }
-                        if ui.button("Study Flashcards Deck").clicked() {
-                            action = ToolbarAction::ToggleFlashcards;
-                            ui.close_menu();
-                        }
-                        if ui.button("Canvas Layers").clicked() {
-                            action = ToolbarAction::ToggleLayers;
-                            ui.close_menu();
-                        }
-                        if ui.button("Stroke Time-Lapse Replay").clicked() {
-                            action = ToolbarAction::ToggleTimeLapse;
-                            ui.close_menu();
-                        }
-                        if ui.button("Page Version Snapshots").clicked() {
-                            action = ToolbarAction::ToggleHistory;
-                            ui.close_menu();
-                        }
-                        if ui.button("MCP Hub (Tools & Servers)").clicked() {
-                            action = ToolbarAction::ToggleMcp;
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Canvas & View").strong().size(11.5));
-                        if ui
-                            .button(if read_only_mode {
-                                "Switch to Edit Mode"
-                            } else {
-                                "Read-Only Annotation Lock"
-                            })
-                            .clicked()
-                        {
-                            action = ToolbarAction::ToggleReadOnly;
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button(match view_mode {
-                                ViewMode::Classic => "Switch to Infinite Canvas",
-                                ViewMode::Infinite => "Switch to Classic A4",
-                            })
-                            .clicked()
-                        {
-                            action = ToolbarAction::ToggleViewMode;
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button(match ui_theme {
-                                UiTheme::Dark => "Paper Theme (Warm Light)",
-                                UiTheme::Light => "Ink Theme (Warm Dark)",
-                            })
-                            .clicked()
-                        {
-                            action = ToolbarAction::ToggleUiTheme;
-                            ui.close_menu();
-                        }
-                        if ui.button("Focus Mode (F11)").clicked() {
-                            action = ToolbarAction::ToggleFocusMode;
-                            ui.close_menu();
-                        }
-                        if ui.button("Command Palette (Ctrl+K)").clicked() {
-                            action = ToolbarAction::OpenCommandPalette;
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("PDF & Export").strong().size(11.5));
-                        if ui.button("Import PDF Book...").clicked() {
-                            action = ToolbarAction::ImportPdf;
-                            ui.close_menu();
-                        }
-                        if ui.button("Export Notebook PDF (.pdf)").clicked() {
-                            action = ToolbarAction::ExportPdf;
-                            ui.close_menu();
-                        }
-                        if ui.button("Export Page SVG (.svg)").clicked() {
-                            action = ToolbarAction::ExportSvg;
-                            ui.close_menu();
-                        }
-                        if ui.button("Export Page PNG (.png)").clicked() {
-                            action = ToolbarAction::ExportPng;
-                            ui.close_menu();
-                        }
-                        if ui.button("Export Page Markdown (.md)").clicked() {
-                            action = ToolbarAction::ExportMarkdown;
-                            ui.close_menu();
-                        }
-                    });
-
-                    // Quiet editorial Assistant toggle with subtle terracotta ink accent
-                    let ai_fill = if show_ai {
-                        accent_soft_for(ui_theme)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let ai_fg = if show_ai {
-                        accent_for(ui_theme)
-                    } else {
-                        ui.visuals().text_color()
-                    };
-                    let (ai_rect, ai_resp) =
-                        ui.allocate_exact_size(Vec2::new(88.0, 26.0), Sense::click());
-                    if show_ai || ai_resp.hovered() {
-                        ui.painter().rect_filled(
-                            ai_rect,
-                            CornerRadius::same(6),
-                            if show_ai {
-                                ai_fill
-                            } else {
-                                ui.visuals().widgets.hovered.bg_fill
-                            },
-                        );
-                    }
-                    draw_tool_icon(
-                        ui.painter(),
-                        Pos2::new(ai_rect.left() + 14.0, ai_rect.center().y),
-                        ToolIcon::Sparkles,
-                        if show_ai { accent_for(ui_theme) } else { ai_fg },
-                    );
-                    ui.painter().text(
-                        Pos2::new(ai_rect.left() + 26.0, ai_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        "Assistant",
-                        egui::FontId::proportional(12.5),
-                        ai_fg,
-                    );
-                    if ai_resp
-                        .on_hover_text("Local Ollama / OpenAI-Compatible Assistant")
-                        .clicked()
-                    {
-                        action = ToolbarAction::ToggleAiSplit;
-                    }
-
-                    ui.menu_button("Paper", |ui| {
-                        ui.label(RichText::new("Stationery Template").strong().size(12.0));
-                        for pat in PaperPattern::ALL {
-                            if ui.selectable_label(page.pattern == pat, pat.label()).clicked() {
-                                action = ToolbarAction::SetPattern(pat);
-                                ui.close_menu();
-                            }
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Paper Theme").strong().size(12.0));
-                        for th in PaperTheme::ALL {
-                            if ui.selectable_label(page.theme == th, th.label()).clicked() {
-                                action = ToolbarAction::SetTheme(th);
-                                ui.close_menu();
-                            }
-                        }
-                    });
-
-                    ui.separator();
-
                     if ui
-                        .add_enabled(can_redo, egui::Button::new("Redo").frame(false))
-                        .on_hover_text("Ctrl+Y")
+                        .add(egui::Button::new(RichText::new("+").size(14.5)).frame(false))
+                        .on_hover_text("Add New Page (Ctrl+Shift+N)")
                         .clicked()
                     {
-                        action = ToolbarAction::Redo;
+                        action = ToolbarAction::OpenAddPageModal;
                     }
-                    if ui
-                        .add_enabled(can_undo, egui::Button::new("Undo").frame(false))
-                        .on_hover_text("Ctrl+Z")
-                        .clicked()
-                    {
-                        action = ToolbarAction::Undo;
-                    }
-
-                    if read_only_mode {
-                        let badge = egui::Button::new(
-                            RichText::new("Read-Only").size(11.5).color(Color32::BLACK),
-                        )
-                        .fill(WARN);
-                        if ui.add(badge).clicked() {
-                            action = ToolbarAction::ToggleReadOnly;
-                        }
-                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut page.title)
+                            .frame(false)
+                            .desired_width(140.0)
+                            .hint_text("Untitled Page"),
+                    );
                 });
             });
 
-            ui.add_space(3.0);
+            ui.add_space(2.0);
             ui.separator();
             ui.add_space(2.0);
 
-            // Row 2: Centered Stylus Tool Dock inside the header (no canvas overlap)
+            // Row 2: Clutter-free icon strip matching Goodnotes 6
             ui.horizontal(|ui| {
-                let tools_total_w =
-                    tools.len() as f32 * slot_w + (tools.len() - 1) as f32 * slot_gap;
-                let dock_content_w = tools_total_w + 114.0;
-                let pad_left = ((ui.available_width() - dock_content_w) * 0.5).max(0.0);
-                if pad_left > 0.0 {
-                    ui.add_space(pad_left);
+                if icon_btn(
+                    ui,
+                    ToolIcon::Sidebar,
+                    show_pages,
+                    ui_theme,
+                    Vec2::new(30.0, 28.0),
+                    "Toggle Pages Drawer (Ctrl+P)",
+                )
+                .clicked()
+                {
+                    action = ToolbarAction::TogglePagesPanel;
+                }
+                if icon_btn(
+                    ui,
+                    ToolIcon::Search,
+                    false,
+                    ui_theme,
+                    Vec2::new(30.0, 28.0),
+                    "Search & Command Palette (Ctrl+K)",
+                )
+                .clicked()
+                {
+                    action = ToolbarAction::OpenCommandPalette;
+                }
+                if icon_btn(
+                    ui,
+                    ToolIcon::Sparkles,
+                    show_ai,
+                    ui_theme,
+                    Vec2::new(30.0, 28.0),
+                    "Local AI Assistant (Ollama / OpenAI)",
+                )
+                .clicked()
+                {
+                    action = ToolbarAction::ToggleAiSplit;
+                }
+                if icon_btn(
+                    ui,
+                    ToolIcon::PdfImport,
+                    false,
+                    ui_theme,
+                    Vec2::new(30.0, 28.0),
+                    "Import PDF Book (up to 512 MB / 5,000 pages)",
+                )
+                .clicked()
+                {
+                    action = ToolbarAction::ImportPdf;
                 }
 
-                let (strip_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(tools_total_w, 38.0), Sense::hover());
-                strip_center_x = strip_rect.center().x + 48.0;
+                // Center primary tool icons
+                let slot_w = 34.0_f32;
+                let slot_gap = 3.0_f32;
+                let tool_count = 9usize;
+                let tools_w = tool_count as f32 * slot_w + (tool_count - 1) as f32 * slot_gap;
+                let right_reserve = 112.0_f32;
+                let pad_left = ((ui.available_width() - tools_w - right_reserve) * 0.5).max(8.0);
+                ui.add_space(pad_left);
 
-                // Tactile terracotta-tinted sliding pill + thin archival ink underline
+                let (strip_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(tools_w, 30.0), Sense::hover());
+                strip_center_x = strip_rect.center().x;
+
                 let accent = accent_for(ui_theme);
                 let pill_x = strip_rect.left() + state.pill_x_spring.value * (slot_w + slot_gap);
-                let pill_rect = Rect::from_min_size(
-                    Pos2::new(pill_x, strip_rect.top()),
-                    Vec2::new(slot_w, 38.0),
-                );
-                ui.painter().rect_filled(
-                    pill_rect,
-                    CornerRadius::same(8),
-                    accent_soft_for(ui_theme),
-                );
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(pill_rect.left() + 10.0, pill_rect.bottom() - 1.5),
-                        Pos2::new(pill_rect.right() - 10.0, pill_rect.bottom() - 1.5),
-                    ],
-                    Stroke::new(2.0_f32, accent),
-                );
+                let pill_rect =
+                    Rect::from_min_size(Pos2::new(pill_x, strip_rect.top()), Vec2::new(slot_w, 30.0));
+                ui.painter()
+                    .rect_filled(pill_rect, CornerRadius::same(7), accent_soft_for(ui_theme));
 
-                for (idx, (group, icon, label, default_pen)) in tools.iter().enumerate() {
+                let pen_icon = if style.pen_type == PenType::Highlighter {
+                    ToolIcon::Highlighter
+                } else {
+                    ToolIcon::Pen
+                };
+                let center_tools: [(usize, ToolIcon, &str, Option<PenType>); 9] = [
+                    (0, ToolIcon::Lasso, "Lasso Select (7) — circle handwriting, text & images to move, resize or delete", Some(PenType::Lasso)),
+                    (1, pen_icon, "Pen & Highlighter (1-5) — click again to show/hide pen bar", Some(PenType::Fountain)),
+                    (2, ToolIcon::Eraser, "Eraser (6)", Some(PenType::Eraser)),
+                    (3, ToolIcon::Text, "Text Box — click anywhere on page to type", Some(PenType::Text)),
+                    (4, ToolIcon::Image, "Insert Image from File", None),
+                    (5, ToolIcon::Shapes, "Shapes (8) — Line, Arrow, Rectangle, Circle, Triangle", Some(PenType::Shape)),
+                    (6, ToolIcon::Tape, "Study Tape (T) — hide & reveal notes", Some(PenType::Tape)),
+                    (7, ToolIcon::Laser, "Laser Pointer (L)", Some(PenType::Laser)),
+                    (8, ToolIcon::Hand, "Hand Pan Tool", Some(PenType::Pan)),
+                ];
+
+                for (slot_idx, icon, tip, maybe_pen) in center_tools {
                     let r = Rect::from_min_size(
                         Pos2::new(
-                            strip_rect.left() + idx as f32 * (slot_w + slot_gap),
+                            strip_rect.left() + slot_idx as f32 * (slot_w + slot_gap),
                             strip_rect.top(),
                         ),
-                        Vec2::new(slot_w, 38.0),
+                        Vec2::new(slot_w, 30.0),
                     );
-                    let resp = ui.interact(r, egui::Id::new(("hdr_tool", idx)), Sense::click());
-                    let is_active = active_group == *group;
+                    let resp = ui.interact(r, egui::Id::new(("gn_tool", slot_idx)), Sense::click());
+                    let is_active = active_slot == slot_idx;
                     if resp.hovered() && !is_active {
                         ui.painter().rect_filled(
                             r,
-                            CornerRadius::same(8),
+                            CornerRadius::same(7),
                             Color32::from_rgba_unmultiplied(150, 145, 135, 32),
                         );
                     }
@@ -539,415 +420,580 @@ pub fn show_editor_header(
                     } else {
                         ui.visuals().text_color()
                     };
-                    draw_tool_icon(ui.painter(), Pos2::new(r.center().x, r.top() + 12.5), *icon, fg);
-                    ui.painter().text(
-                        Pos2::new(r.center().x, r.bottom() - 9.5),
-                        egui::Align2::CENTER_CENTER,
-                        *label,
-                        egui::FontId::proportional(9.5),
-                        fg,
-                    );
+                    draw_tool_icon(ui.painter(), r.center(), icon, fg);
 
-                    if resp.clicked() {
-                        if is_active || matches!(group, CapsuleGroup::Insert | CapsuleGroup::Study) {
-                            if state.open_popover == Some(*group) {
-                                state.close_popover();
-                            } else {
-                                state.open_popover = Some(*group);
-                                state.popover_spring.set_target(1.0);
+                    if resp.on_hover_text(tip).clicked() {
+                        match maybe_pen {
+                            None => {
+                                // Direct 1-click Image insertion
+                                action = ToolbarAction::InsertImage;
                             }
-                        } else {
-                            state.close_popover();
-                        }
-                        if !is_active {
-                            let target_pen = match group {
-                                CapsuleGroup::Pen => {
-                                    if matches!(
-                                        style.pen_type,
-                                        PenType::Ballpoint
-                                            | PenType::Fountain
-                                            | PenType::Calligraphy
-                                            | PenType::Brush
-                                    ) {
-                                        style.pen_type
-                                    } else {
-                                        *default_pen
-                                    }
-                                }
-                                _ => *default_pen,
-                            };
-                            action = ToolbarAction::SelectTool(target_pen);
-                        }
-                    }
-                }
-
-                ui.separator();
-
-                // 3 Favorite Quick Ink Dots + Live Stroke Size Preview
-                for (slot_i, fav) in quick_colors.iter_mut().enumerate() {
-                    let col = to_color32(*fav);
-                    let selected = style.color == *fav;
-                    let (dot_r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                    ui.painter().circle_filled(dot_r.center(), 7.5, col);
-                    ui.painter().circle_stroke(
-                        dot_r.center(),
-                        7.5,
-                        Stroke::new(0.8_f32, Color32::from_gray(145)),
-                    );
-                    if selected {
-                        ui.painter().circle_stroke(
-                            dot_r.center(),
-                            9.5,
-                            Stroke::new(2.0_f32, ACCENT),
-                        );
-                    }
-                    let resp = resp.on_hover_text(format!(
-                        "Ink Slot {} (Left-click: use, Right-click: save current color)",
-                        slot_i + 1
-                    ));
-                    if resp.clicked() {
-                        style.color = *fav;
-                    }
-                    if resp.secondary_clicked() {
-                        *fav = style.color;
-                    }
-                }
-
-                let (sz_r, sz_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                let preview_rad = (style.size * 0.45).clamp(2.5, 9.5);
-                ui.painter()
-                    .circle_filled(sz_r.center(), preview_rad, to_color32(style.color));
-                ui.painter().circle_stroke(
-                    sz_r.center(),
-                    preview_rad,
-                    Stroke::new(0.8_f32, Color32::from_gray(145)),
-                );
-                if sz_resp
-                    .on_hover_text("Click to adjust stroke width & color")
-                    .clicked()
-                {
-                    if state.open_popover == Some(CapsuleGroup::Pen) {
-                        state.close_popover();
-                    } else {
-                        state.open_popover = Some(CapsuleGroup::Pen);
-                        state.popover_spring.set_target(1.0);
-                    }
-                }
-            });
-        });
-
-    let header_bottom = panel_resp.response.rect.bottom();
-    let (cap_bg, cap_border) = capsule_colors(ui_theme);
-    let mut pointer_over_popover = false;
-
-    // Animated Contextual Popover anchored cleanly DOWNWARD right below Row 2
-    if let Some(group) = state.open_popover {
-        let t = ease_out_cubic(state.popover_spring.value.clamp(0.0, 1.0));
-        if t > 0.02 {
-            let slide_y = (1.0 - t) * 10.0;
-            let pop_w = 376.0_f32;
-            let screen = ctx.screen_rect();
-            let pop_anchor = Pos2::new(
-                (strip_center_x - pop_w * 0.5).clamp(screen.left() + 12.0, screen.right() - pop_w - 12.0),
-                header_bottom + 6.0 - slide_y,
-            );
-            let pop_area = egui::Area::new(egui::Id::new("capsule_contextual_popover"))
-                .pivot(egui::Align2::LEFT_TOP)
-                .fixed_pos(pop_anchor)
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(cap_bg)
-                        .stroke(Stroke::new(1.0_f32, cap_border))
-                        .corner_radius(CornerRadius::same(12))
-                        .shadow(egui::Shadow {
-                            offset: [0, 8],
-                            blur: 22,
-                            spread: 0,
-                            color: Color32::from_black_alpha(85),
-                        })
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(pop_w - 24.0);
-                            match group {
-                                CapsuleGroup::Pen | CapsuleGroup::Highlight => {
-                                    if group == CapsuleGroup::Pen {
-                                        ui.label(RichText::new("Pen Style").strong().size(12.0));
-                                        ui.horizontal_wrapped(|ui| {
-                                            for (pen, lbl) in [
-                                                (PenType::Ballpoint, "Ballpoint"),
-                                                (PenType::Fountain, "Fountain"),
-                                                (PenType::Calligraphy, "Calligraphy"),
-                                                (PenType::Brush, "Brush"),
-                                            ] {
-                                                if ui
-                                                    .selectable_label(style.pen_type == pen, lbl)
-                                                    .clicked()
-                                                {
-                                                    action = ToolbarAction::SelectTool(pen);
-                                                }
-                                            }
-                                        });
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .selectable_label(auto_snap_shapes, "Auto-Shape")
-                                                .clicked()
-                                            {
-                                                action = ToolbarAction::ToggleAutoSnap;
-                                            }
-                                            if ui
-                                                .selectable_label(scribble_to_erase, "Scribble-Erase")
-                                                .clicked()
-                                            {
-                                                action = ToolbarAction::ToggleScribbleErase;
-                                            }
-                                        });
-                                        ui.separator();
-                                    } else {
-                                        ui.label(
-                                            RichText::new("Highlighter Settings").strong().size(12.0),
-                                        );
-                                    }
-
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Size").size(11.5).weak());
-                                        for &sz in quick_sizes {
-                                            if ui
-                                                .selectable_label(
-                                                    (style.size - sz).abs() < 0.3,
-                                                    format!("{sz:.1}"),
-                                                )
-                                                .clicked()
-                                            {
-                                                style.size = sz;
-                                            }
-                                        }
-                                        ui.spacing_mut().slider_width = 90.0;
-                                        ui.add(egui::Slider::new(&mut style.size, 1.0..=28.0));
-                                    });
-
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        for &c in &INK_PALETTE {
-                                            let col = to_color32(c);
-                                            let sel = style.color == c;
-                                            let (rect, resp) = ui.allocate_exact_size(
-                                                Vec2::splat(22.0),
-                                                Sense::click(),
-                                            );
-                                            ui.painter().circle_filled(rect.center(), 8.5, col);
-                                            ui.painter().circle_stroke(
-                                                rect.center(),
-                                                8.5,
-                                                Stroke::new(0.8_f32, Color32::from_gray(145)),
-                                            );
-                                            if sel {
-                                                ui.painter().circle_stroke(
-                                                    rect.center(),
-                                                    10.0,
-                                                    Stroke::new(2.0_f32, ACCENT),
-                                                );
-                                            }
-                                            if resp.clicked() {
-                                                style.color = c;
-                                            }
-                                        }
-                                        let mut srgba = Color32::from_rgba_unmultiplied(
-                                            style.color[0],
-                                            style.color[1],
-                                            style.color[2],
-                                            255,
-                                        );
-                                        if ui.color_edit_button_srgba(&mut srgba).changed() {
-                                            style.color = [srgba.r(), srgba.g(), srgba.b(), 255];
-                                        }
-                                    });
-                                }
-                                CapsuleGroup::Eraser => {
-                                    ui.label(RichText::new("Precision Eraser").strong().size(12.0));
-                                    ui.add(
-                                        egui::Slider::new(&mut style.size, 6.0..=36.0)
-                                            .text("Radius"),
-                                    );
-                                    ui.add_space(4.0);
-                                    if ui
-                                        .button(RichText::new("Clear Entire Page").color(DANGER))
-                                        .clicked()
-                                    {
-                                        action = ToolbarAction::ClearPage;
+                            Some(pen) => {
+                                if is_active {
+                                    state.show_sub_toolbar = !state.show_sub_toolbar;
+                                    if !state.show_sub_toolbar {
                                         state.close_popover();
                                     }
-                                }
-                                CapsuleGroup::Insert => {
-                                    ui.label(RichText::new("Insert on Canvas").strong().size(12.0));
-                                    ui.horizontal_wrapped(|ui| {
-                                        if ui
-                                            .selectable_label(
-                                                style.pen_type == PenType::Shape,
-                                                "Shape Tool",
-                                            )
-                                            .clicked()
-                                        {
-                                            action = ToolbarAction::SelectTool(PenType::Shape);
-                                        }
-                                        if ui
-                                            .selectable_label(
-                                                style.pen_type == PenType::Text,
-                                                "Text Box",
-                                            )
-                                            .clicked()
-                                        {
-                                            action = ToolbarAction::SelectTool(PenType::Text);
-                                            state.close_popover();
-                                        }
-                                        if ui
-                                            .selectable_label(
-                                                style.pen_type == PenType::Code,
-                                                "Code Block",
-                                            )
-                                            .clicked()
-                                        {
-                                            action = ToolbarAction::SelectTool(PenType::Code);
-                                            state.close_popover();
-                                        }
-                                        if ui.button("+ Image").clicked() {
-                                            action = ToolbarAction::InsertImage;
-                                            state.close_popover();
-                                        }
-                                    });
-                                    if style.pen_type == PenType::Shape {
-                                        ui.horizontal_wrapped(|ui| {
-                                            for kind in ShapeKind::ALL {
-                                                if ui
-                                                    .selectable_label(
-                                                        shape_kind == kind,
-                                                        kind.label(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    action = ToolbarAction::SelectShapeKind(kind);
-                                                }
-                                            }
-                                        });
-                                    }
-                                    ui.separator();
-                                    ui.label(
-                                        RichText::new("Stickers & Elements").strong().size(11.5),
-                                    );
-                                    ui.horizontal_wrapped(|ui| {
-                                        for kind in StickerKind::ALL {
-                                            if ui.small_button(kind.label()).clicked() {
-                                                action = ToolbarAction::AddSticker(kind);
-                                                state.close_popover();
-                                            }
-                                        }
-                                    });
-                                    if !custom_elements.is_empty() {
-                                        ui.separator();
-                                        ui.horizontal_wrapped(|ui| {
-                                            for el in custom_elements {
-                                                if ui.small_button(&el.name).clicked() {
-                                                    action = ToolbarAction::StampCustomElement(
-                                                        el.id.clone(),
-                                                    );
-                                                    state.close_popover();
-                                                }
-                                                if ui.small_button("x").clicked() {
-                                                    action = ToolbarAction::DeleteCustomElement(
-                                                        el.id.clone(),
-                                                    );
-                                                }
-                                            }
-                                        });
-                                    }
-                                }
-                                CapsuleGroup::Study => {
-                                    ui.label(
-                                        RichText::new("Study & Presentation Tools")
-                                            .strong()
-                                            .size(12.0),
-                                    );
-                                    ui.horizontal_wrapped(|ui| {
-                                        if ui
-                                            .selectable_label(
-                                                style.pen_type == PenType::Tape,
-                                                "Study Tape (T)",
-                                            )
-                                            .clicked()
-                                        {
-                                            action = ToolbarAction::SelectTool(PenType::Tape);
-                                        }
-                                        if ui
-                                            .selectable_label(
-                                                style.pen_type == PenType::Laser,
-                                                "Laser Pointer (L)",
-                                            )
-                                            .clicked()
-                                        {
-                                            action = ToolbarAction::SelectTool(PenType::Laser);
-                                        }
-                                        if ui
-                                            .selectable_label(ruler_enabled, "Ruler")
-                                            .clicked()
-                                        {
-                                            action = ToolbarAction::ToggleRuler;
-                                        }
-                                        if ui
-                                            .selectable_label(zoom_window_open, "Zoom Box")
-                                            .clicked()
-                                        {
-                                            action = ToolbarAction::ToggleZoomWindow;
-                                            state.close_popover();
-                                        }
-                                        if ui.button("Flashcards").clicked() {
-                                            action = ToolbarAction::ToggleFlashcards;
-                                            state.close_popover();
-                                        }
-                                    });
-                                    if style.pen_type == PenType::Laser {
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .button(if laser_trail_mode {
-                                                    "Laser Mode: Trail"
-                                                } else {
-                                                    "Laser Mode: Dot"
-                                                })
-                                                .clicked()
-                                            {
-                                                action = ToolbarAction::ToggleLaserTrail;
-                                            }
-                                        });
-                                    }
-                                    if !page.tape_strips.is_empty()
-                                        || style.pen_type == PenType::Tape
+                                } else {
+                                    let chosen = if slot_idx == 1
+                                        && (style.pen_type.is_ink_tool())
                                     {
-                                        ui.horizontal(|ui| {
-                                            if ui.small_button("Hide All Tape").clicked() {
-                                                action = ToolbarAction::ToggleTapeAll(false);
-                                            }
-                                            if ui.small_button("Reveal All Tape").clicked() {
-                                                action = ToolbarAction::ToggleTapeAll(true);
-                                            }
-                                        });
-                                    }
+                                        style.pen_type
+                                    } else {
+                                        pen
+                                    };
+                                    action = ToolbarAction::SelectTool(chosen);
+                                    state.show_sub_toolbar = true;
                                 }
-                                CapsuleGroup::Hand | CapsuleGroup::Lasso => {
-                                    ui.label(RichText::new("Navigation").strong().size(12.0));
-                                    if ui
-                                        .selectable_label(read_only_mode, "Read-Only Mode")
-                                        .clicked()
-                                    {
-                                        action = ToolbarAction::ToggleReadOnly;
+                            }
+                        }
+                    }
+                }
+
+                // More canvas tools dropdown menu (Code Block, Stickers, Elements, Ruler, Zoom Box, Flashcards, Layers)
+                ui.menu_button("Tools", |ui| {
+                    if ui.button("Code Block (click canvas to place)").clicked() {
+                        action = ToolbarAction::SelectTool(PenType::Code);
+                        ui.close_menu();
+                    }
+                    ui.menu_button("Stickers & Callouts", |ui| {
+                        for kind in StickerKind::ALL {
+                            if ui.button(kind.label()).clicked() {
+                                action = ToolbarAction::AddSticker(kind);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if !custom_elements.is_empty() {
+                        ui.menu_button("Saved Elements", |ui| {
+                            for el in custom_elements {
+                                ui.horizontal(|ui| {
+                                    if ui.button(&el.name).clicked() {
+                                        action = ToolbarAction::StampCustomElement(el.id.clone());
+                                        ui.close_menu();
                                     }
+                                    if ui.small_button("x").clicked() {
+                                        action = ToolbarAction::DeleteCustomElement(el.id.clone());
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    ui.separator();
+                    if ui
+                        .selectable_label(ruler_enabled, "Straightedge Ruler")
+                        .clicked()
+                    {
+                        action = ToolbarAction::ToggleRuler;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .selectable_label(zoom_window_open, "Precision Zoom Box (Ctrl+Shift+M)")
+                        .clicked()
+                    {
+                        action = ToolbarAction::ToggleZoomWindow;
+                        ui.close_menu();
+                    }
+                    if ui.button("Study Flashcards").clicked() {
+                        action = ToolbarAction::ToggleFlashcards;
+                        ui.close_menu();
+                    }
+                    if ui.button("Canvas Layers").clicked() {
+                        action = ToolbarAction::ToggleLayers;
+                        ui.close_menu();
+                    }
+                });
+
+                // Right utilities: + Page, Export/Paper, Overflow (...)
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("...", |ui| {
+                        if ui
+                            .button(match ui_theme {
+                                UiTheme::Dark => "Paper Theme (Light)",
+                                UiTheme::Light => "Ink Theme (Dark)",
+                            })
+                            .clicked()
+                        {
+                            action = ToolbarAction::ToggleUiTheme;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(match view_mode {
+                                ViewMode::Classic => "Infinite Canvas Mode",
+                                ViewMode::Infinite => "Classic Page Mode",
+                            })
+                            .clicked()
+                        {
+                            action = ToolbarAction::ToggleViewMode;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(if read_only_mode {
+                                "Switch to Edit Mode"
+                            } else {
+                                "Read-Only Lock"
+                            })
+                            .clicked()
+                        {
+                            action = ToolbarAction::ToggleReadOnly;
+                            ui.close_menu();
+                        }
+                        if ui.button("Focus Mode (F11)").clicked() {
+                            action = ToolbarAction::ToggleFocusMode;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Notebooks & Sections (Ctrl+B)").clicked() {
+                            action = ToolbarAction::ToggleSidebar;
+                            ui.close_menu();
+                        }
+                        if ui.button("Page Snapshots").clicked() {
+                            action = ToolbarAction::ToggleHistory;
+                            ui.close_menu();
+                        }
+                        if ui.button("Stroke Time-Lapse").clicked() {
+                            action = ToolbarAction::ToggleTimeLapse;
+                            ui.close_menu();
+                        }
+                        if ui.button("MCP Tools Hub").clicked() {
+                            action = ToolbarAction::ToggleMcp;
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.menu_button("Export", |ui| {
+                        if ui.button("Export Notebook as PDF (.pdf)").clicked() {
+                            action = ToolbarAction::ExportPdf;
+                            ui.close_menu();
+                        }
+                        if ui.button("Export Page as PNG (.png)").clicked() {
+                            action = ToolbarAction::ExportPng;
+                            ui.close_menu();
+                        }
+                        if ui.button("Export Page as SVG (.svg)").clicked() {
+                            action = ToolbarAction::ExportSvg;
+                            ui.close_menu();
+                        }
+                        if ui.button("Export Page as Markdown (.md)").clicked() {
+                            action = ToolbarAction::ExportMarkdown;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.menu_button("Paper Template & Theme", |ui| {
+                            for pat in PaperPattern::ALL {
+                                if ui.selectable_label(page.pattern == pat, pat.label()).clicked() {
+                                    action = ToolbarAction::SetPattern(pat);
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            for th in PaperTheme::ALL {
+                                if ui.selectable_label(page.theme == th, th.label()).clicked() {
+                                    action = ToolbarAction::SetTheme(th);
+                                    ui.close_menu();
                                 }
                             }
                         });
+                    });
+
+                    if icon_btn(
+                        ui,
+                        ToolIcon::AddPage,
+                        false,
+                        ui_theme,
+                        Vec2::new(28.0, 28.0),
+                        "Add Page (Ctrl+Shift+N)",
+                    )
+                    .clicked()
+                    {
+                        action = ToolbarAction::OpenAddPageModal;
+                    }
                 });
-            if pop_area.response.hovered() {
-                pointer_over_popover = true;
-            }
-        }
+            });
+        });
+
+    // Contextual Floating Horizontal Sub-Toolbar Pill (Goodnotes 6 pattern, zero canvas clutter)
+    let header_bottom = panel_resp.response.rect.bottom();
+    let (cap_bg, cap_border) = capsule_colors(ui_theme);
+    let screen = ctx.screen_rect();
+    let show_bar = state.show_sub_toolbar && matches!(active_slot, 1 | 2 | 5 | 6 | 7);
+
+    let mut wheel_anchor_x = strip_center_x;
+    let mut sub_bar_bottom = header_bottom + 42.0;
+
+    if show_bar {
+        let min_left = if show_pages { 248.0 + 96.0 } else { 96.0 };
+        let half_est = (state.last_sub_width * 0.5).clamp(120.0, 340.0);
+        let clamped_center = strip_center_x
+            .clamp(screen.left() + min_left + half_est, (screen.right() - half_est - 12.0).max(screen.left() + min_left + half_est));
+        let sub_area = egui::Area::new(egui::Id::new("goodnotes_sub_toolbar_pill"))
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(Pos2::new(clamped_center, header_bottom + 6.0))
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(cap_bg)
+                    .stroke(Stroke::new(1.0_f32, cap_border))
+                    .corner_radius(CornerRadius::same(14))
+                    .shadow(egui::Shadow {
+                        offset: [0, 4],
+                        blur: 14,
+                        spread: 0,
+                        color: Color32::from_black_alpha(65),
+                    })
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            match active_slot {
+                                1 => {
+                                    // Pen styles + Highlighter
+                                    for (pen, lbl) in [
+                                        (PenType::Ballpoint, "Ball"),
+                                        (PenType::Fountain, "Fountain"),
+                                        (PenType::Calligraphy, "Callig"),
+                                        (PenType::Brush, "Brush"),
+                                        (PenType::Highlighter, "Mark"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(style.pen_type == pen, lbl)
+                                            .clicked()
+                                        {
+                                            let saved_col = style.color;
+                                            action = ToolbarAction::SelectTool(pen);
+                                            style.color = saved_col;
+                                        }
+                                    }
+
+                                    ui.separator();
+
+                                    // 3 stroke thickness preview buttons
+                                    for &sz in quick_sizes {
+                                        let is_sz = (style.size - sz).abs() < 0.35;
+                                        let (r, resp) =
+                                            ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+                                        if is_sz {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                CornerRadius::same(6),
+                                                accent_soft_for(ui_theme),
+                                            );
+                                        }
+                                        let stroke_w = (sz * 0.48).clamp(1.2, 4.6);
+                                        ui.painter().line_segment(
+                                            [
+                                                Pos2::new(r.left() + 4.0, r.center().y),
+                                                Pos2::new(r.right() - 4.0, r.center().y),
+                                            ],
+                                            Stroke::new(stroke_w, ui.visuals().text_color()),
+                                        );
+                                        if resp.on_hover_text(format!("Width {sz:.1}px")).clicked() {
+                                            style.size = sz;
+                                        }
+                                    }
+
+                                    ui.separator();
+
+                                    // Quick ink slots + extra swatches + HSV Color Wheel button
+                                    draw_swatch_row(ui, quick_colors, &mut style.color, true);
+                                    let mut extra = [INK_PALETTE[3], INK_PALETTE[4], INK_PALETTE[5]];
+                                    draw_swatch_row(ui, &mut extra, &mut style.color, false);
+
+                                    let cw_resp = icon_btn(
+                                        ui,
+                                        ToolIcon::ColorWheel,
+                                        state.show_color_wheel,
+                                        ui_theme,
+                                        Vec2::splat(24.0),
+                                        "Color Wheel & Custom Colors",
+                                    );
+                                    wheel_anchor_x = cw_resp.rect.center().x;
+                                    if cw_resp.clicked() {
+                                        state.show_color_wheel = !state.show_color_wheel;
+                                        state.show_pen_settings = false;
+                                    }
+
+                                    let set_resp = icon_btn(
+                                        ui,
+                                        ToolIcon::Settings,
+                                        state.show_pen_settings,
+                                        ui_theme,
+                                        Vec2::splat(24.0),
+                                        "Pen Gestures (Draw & Hold, Scribble-Erase, Size)",
+                                    );
+                                    if set_resp.clicked() {
+                                        state.show_pen_settings = !state.show_pen_settings;
+                                        state.show_color_wheel = false;
+                                    }
+                                }
+                                2 => {
+                                    // Eraser sub-toolbar: Standard (segment) vs Whole Stroke + 3 sizes + Clear Page
+                                    if ui
+                                        .selectable_label(!stroke_eraser_mode, "Standard")
+                                        .on_hover_text("Erase only touched parts of strokes")
+                                        .clicked()
+                                        && stroke_eraser_mode
+                                    {
+                                        action = ToolbarAction::ToggleStrokeEraser;
+                                    }
+                                    if ui
+                                        .selectable_label(stroke_eraser_mode, "Stroke")
+                                        .on_hover_text("Erase entire stroke on touch")
+                                        .clicked()
+                                        && !stroke_eraser_mode
+                                    {
+                                        action = ToolbarAction::ToggleStrokeEraser;
+                                    }
+                                    ui.separator();
+                                    for (sz, lbl, r_vis) in [
+                                        (10.0_f32, "Small (10px)", 3.5_f32),
+                                        (18.0, "Medium (18px)", 5.5),
+                                        (30.0, "Large (30px)", 8.0),
+                                    ] {
+                                        let is_sz = (style.size - sz).abs() < 2.0;
+                                        let (r, resp) =
+                                            ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                                        if is_sz {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                CornerRadius::same(6),
+                                                accent_soft_for(ui_theme),
+                                            );
+                                        }
+                                        ui.painter().circle_stroke(
+                                            r.center(),
+                                            r_vis,
+                                            Stroke::new(1.3_f32, ui.visuals().text_color()),
+                                        );
+                                        if resp.on_hover_text(lbl).clicked() {
+                                            style.size = sz;
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .button(RichText::new("Clear Page").color(DANGER))
+                                        .clicked()
+                                    {
+                                        action = ToolbarAction::ClearPage;
+                                    }
+                                }
+                                5 => {
+                                    // Shapes sub-toolbar
+                                    for kind in ShapeKind::ALL {
+                                        if ui
+                                            .selectable_label(shape_kind == kind, kind.label())
+                                            .clicked()
+                                        {
+                                            action = ToolbarAction::SelectShapeKind(kind);
+                                        }
+                                    }
+                                    ui.separator();
+                                    draw_swatch_row(ui, quick_colors, &mut style.color, true);
+                                    let cw_resp = icon_btn(
+                                        ui,
+                                        ToolIcon::ColorWheel,
+                                        state.show_color_wheel,
+                                        ui_theme,
+                                        Vec2::splat(24.0),
+                                        "Shape Color Wheel",
+                                    );
+                                    wheel_anchor_x = cw_resp.rect.center().x;
+                                    if cw_resp.clicked() {
+                                        state.show_color_wheel = !state.show_color_wheel;
+                                        state.show_pen_settings = false;
+                                    }
+                                }
+                                6 => {
+                                    ui.label(RichText::new("Study Tape:").size(11.5).weak());
+                                    if ui.small_button("Hide All").clicked() {
+                                        action = ToolbarAction::ToggleTapeAll(false);
+                                    }
+                                    if ui.small_button("Reveal All").clicked() {
+                                        action = ToolbarAction::ToggleTapeAll(true);
+                                    }
+                                }
+                                7 => {
+                                    ui.label(RichText::new("Laser:").size(11.5).weak());
+                                    if ui
+                                        .selectable_label(laser_trail_mode, "Trail")
+                                        .clicked()
+                                        && !laser_trail_mode
+                                    {
+                                        action = ToolbarAction::ToggleLaserTrail;
+                                    }
+                                    if ui
+                                        .selectable_label(!laser_trail_mode, "Dot")
+                                        .clicked()
+                                        && laser_trail_mode
+                                    {
+                                        action = ToolbarAction::ToggleLaserTrail;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        });
+                    });
+            });
+        state.last_sub_width = sub_area.response.rect.width().max(120.0);
+        overlay_rects.push(sub_area.response.rect);
+        sub_bar_bottom = sub_area.response.rect.bottom();
     }
 
-    (action, pointer_over_popover)
+    // Anchored Color Wheel Popover (stays open while dragging HSV picker/sliders!)
+    if state.show_color_wheel && matches!(active_slot, 1 | 5) {
+        let pop_w = 248.0_f32;
+        let pop_x =
+            (wheel_anchor_x - pop_w * 0.5).clamp(screen.left() + 12.0, screen.right() - pop_w - 12.0);
+        let cw_area = egui::Area::new(egui::Id::new("goodnotes_color_wheel_popover"))
+            .fixed_pos(Pos2::new(pop_x, sub_bar_bottom + 6.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(cap_bg)
+                    .stroke(Stroke::new(1.0_f32, cap_border))
+                    .corner_radius(CornerRadius::same(12))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 22,
+                        spread: 0,
+                        color: Color32::from_black_alpha(95),
+                    })
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 24.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Color Wheel").strong().size(12.5));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Done").clicked() {
+                                    state.show_color_wheel = false;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        let mut srgba = Color32::from_rgba_unmultiplied(
+                            style.color[0],
+                            style.color[1],
+                            style.color[2],
+                            255,
+                        );
+                        if egui::color_picker::color_picker_color32(
+                            ui,
+                            &mut srgba,
+                            egui::color_picker::Alpha::Opaque,
+                        ) {
+                            style.color = [srgba.r(), srgba.g(), srgba.b(), 255];
+                        }
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Editorial Ink Presets").size(11.0).weak());
+                        ui.horizontal_wrapped(|ui| {
+                            let mut presets = INK_PALETTE;
+                            draw_swatch_row(ui, &mut presets, &mut style.color, false);
+                        });
+                    });
+            });
+        overlay_rects.push(cw_area.response.rect);
+    }
+
+    // Anchored Pen Gestures & Width Popover
+    if state.show_pen_settings && active_slot == 1 {
+        let pop_w = 248.0_f32;
+        let pop_x =
+            (wheel_anchor_x + 28.0 - pop_w * 0.5).clamp(screen.left() + 12.0, screen.right() - pop_w - 12.0);
+        let ps_area = egui::Area::new(egui::Id::new("goodnotes_pen_settings_popover"))
+            .fixed_pos(Pos2::new(pop_x, sub_bar_bottom + 6.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(cap_bg)
+                    .stroke(Stroke::new(1.0_f32, cap_border))
+                    .corner_radius(CornerRadius::same(12))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 22,
+                        spread: 0,
+                        color: Color32::from_black_alpha(95),
+                    })
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 24.0);
+                        ui.label(RichText::new("Pen Gestures & Size").strong().size(12.5));
+                        ui.add_space(4.0);
+                        ui.add(egui::Slider::new(&mut style.size, 1.0..=28.0).text("px"));
+                        ui.separator();
+                        let mut hold_snap = auto_snap_shapes;
+                        if ui
+                            .checkbox(&mut hold_snap, "Draw and Hold to Snap Shapes")
+                            .on_hover_text("Pause briefly at the end of a stroke to snap into a straight line or shape")
+                            .changed()
+                        {
+                            action = ToolbarAction::ToggleAutoSnap;
+                        }
+                        let mut scribble = scribble_to_erase;
+                        if ui
+                            .checkbox(&mut scribble, "Scribble to Erase")
+                            .on_hover_text("Scratch back and forth over ink to erase it")
+                            .changed()
+                        {
+                            action = ToolbarAction::ToggleScribbleErase;
+                        }
+                    });
+            });
+        overlay_rects.push(ps_area.response.rect);
+    }
+
+    (action, overlay_rects)
+}
+
+/// Goodnotes-style floating Undo / Redo pill anchored neatly at the top-left of the canvas.
+pub fn show_floating_undo_redo_pill(
+    ctx: &egui::Context,
+    canvas_rect: Rect,
+    ui_theme: UiTheme,
+    can_undo: bool,
+    can_redo: bool,
+) -> (Option<ToolbarAction>, Rect) {
+    let mut act = None;
+    let (cap_bg, cap_border) = capsule_colors(ui_theme);
+    let area = egui::Area::new(egui::Id::new("goodnotes_undo_redo_pill"))
+        .fixed_pos(Pos2::new(canvas_rect.left() + 14.0, canvas_rect.top() + 12.0))
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(cap_bg)
+                .stroke(Stroke::new(1.0_f32, cap_border))
+                .corner_radius(CornerRadius::same(10))
+                .shadow(egui::Shadow {
+                    offset: [0, 3],
+                    blur: 10,
+                    spread: 0,
+                    color: Color32::from_black_alpha(55),
+                })
+                .inner_margin(Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let undo_col = if can_undo {
+                            ui.visuals().text_color()
+                        } else {
+                            ui.visuals().weak_text_color()
+                        };
+                        let (ur, uresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                        draw_tool_icon(ui.painter(), ur.center(), ToolIcon::Undo, undo_col);
+                        if uresp.on_hover_text("Undo (Ctrl+Z)").clicked() && can_undo {
+                            act = Some(ToolbarAction::Undo);
+                        }
+
+                        let redo_col = if can_redo {
+                            ui.visuals().text_color()
+                        } else {
+                            ui.visuals().weak_text_color()
+                        };
+                        let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                        draw_tool_icon(ui.painter(), rr.center(), ToolIcon::Redo, redo_col);
+                        if rresp.on_hover_text("Redo (Ctrl+Y)").clicked() && can_redo {
+                            act = Some(ToolbarAction::Redo);
+                        }
+                    });
+                });
+        });
+
+    (act, area.response.rect)
 }

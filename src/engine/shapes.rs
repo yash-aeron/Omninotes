@@ -93,21 +93,22 @@ pub fn generate_shape_points(kind: ShapeKind, start: Point, end: Point) -> Vec<P
 }
 
 /// GoodNotes 6 Scribble-to-Erase gesture detector:
-/// Detects rapid zig-zag scratch-out strokes (>= 3 sharp direction reversals > 125 deg)
-/// with dense self-overlap inside a compact bounding box.
+/// Requires a dense rapid back-and-forth scratch-out (>= 5 sharp reversals > 145 deg,
+/// path length >= 3.8x bounding diagonal) so normal cursive words, letters ('m', 'w', 's'),
+/// and loops ('8', spirals) are never misclassified as an erase gesture.
 pub fn is_scribble_erase(points: &[Point]) -> bool {
-    if points.len() < 10 {
+    if points.len() < 12 {
         return false;
     }
 
-    // Subsample segments >= 6px so tiny hand jitter does not count as reversals
+    // Subsample segments >= 8px so normal handwriting tremor never counts as reversals
     let mut key_pts = vec![points[0]];
     for &p in &points[1..] {
-        if dist(*key_pts.last().unwrap(), p) >= 6.0 {
+        if dist(*key_pts.last().unwrap(), p) >= 8.0 {
             key_pts.push(p);
         }
     }
-    if key_pts.len() < 6 {
+    if key_pts.len() < 8 {
         return false;
     }
 
@@ -123,7 +124,7 @@ pub fn is_scribble_erase(points: &[Point]) -> bool {
     }
     let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
     let total_len = path_length(&key_pts);
-    if diag < 20.0 || total_len < diag * 2.2 {
+    if diag < 24.0 || total_len < diag * 3.8 {
         return false;
     }
 
@@ -135,20 +136,43 @@ pub fn is_scribble_erase(points: &[Point]) -> bool {
         let v2y = win[2].y - win[1].y;
         let l1 = (v1x * v1x + v1y * v1y).sqrt();
         let l2 = (v2x * v2x + v2y * v2y).sqrt();
-        if l1 > 4.0 && l2 > 4.0 {
+        if l1 > 6.0 && l2 > 6.0 {
             let dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
-            // cos(125 deg) ~= -0.57
-            if dot < -0.55 {
+            // cos(145 deg) ~= -0.82
+            if dot < -0.82 {
                 reversals += 1;
             }
         }
     }
 
-    reversals >= 3
+    if reversals < 5 {
+        return false;
+    }
+
+    let t0 = key_pts.first().map(|p| p.time_ms).unwrap_or(0);
+    let t1 = key_pts.last().map(|p| p.time_ms).unwrap_or(0);
+    if t1 > t0 {
+        let ms_per_rev = (t1 - t0) as f32 / reversals as f32;
+        if ms_per_rev > 450.0 {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Detect clean geometric primitives (Line, Circle, Rectangle, Triangle) from raw freehand ink.
+#[cfg(test)]
 pub fn recognize_shape(points: &[Point]) -> Option<(ShapeKind, Vec<Point>)> {
+    recognize_shape_inner(points, 0.91)
+}
+
+/// Generous recognition variant used when the user holds down the stylus at stroke end (Draw & Hold).
+pub fn recognize_shape_for_hold(points: &[Point]) -> Option<(ShapeKind, Vec<Point>)> {
+    recognize_shape_inner(points, 0.85)
+}
+
+fn recognize_shape_inner(points: &[Point], line_straightness: f32) -> Option<(ShapeKind, Vec<Point>)> {
     if points.len() < 8 {
         return None;
     }
@@ -162,7 +186,7 @@ pub fn recognize_shape(points: &[Point]) -> Option<(ShapeKind, Vec<Point>)> {
     let direct = dist(start, end);
 
     // 1. Straight line
-    if direct > 32.0 && (direct / total_len) > 0.91 {
+    if direct > 32.0 && (direct / total_len) > line_straightness {
         return Some((ShapeKind::Line, generate_shape_points(ShapeKind::Line, start, end)));
     }
 
@@ -335,5 +359,27 @@ mod tests {
             })
             .collect();
         assert!(recognize_shape(&scribble).is_none());
+    }
+
+    #[test]
+    fn scribble_erase_ignores_handwriting_letters_and_loops() {
+        // Cursive 'm' / 'w' wave moving forward cleanly (horizontal progression, < 5 sharp >145 deg reversals)
+        let letter_m: Vec<Point> = (0..30)
+            .map(|i| {
+                let x = 20.0 + i as f32 * 4.5;
+                let y = 100.0 + ((i as f32 * 0.65).sin()) * 16.0;
+                Point::new(x, y, 0.5, i as u64 * 18)
+            })
+            .collect();
+        assert!(!is_scribble_erase(&letter_m), "Cursive 'm' must not trigger scribble erase");
+
+        // Circular loop / figure-8 handwriting
+        let loop_8: Vec<Point> = (0..36)
+            .map(|i| {
+                let t = (i as f32 / 36.0) * std::f32::consts::TAU;
+                Point::new(100.0 + t.sin() * 18.0, 100.0 + (t * 2.0).sin() * 14.0, 0.5, i as u64 * 20)
+            })
+            .collect();
+        assert!(!is_scribble_erase(&loop_8), "Figure-8 loop must not trigger scribble erase");
     }
 }

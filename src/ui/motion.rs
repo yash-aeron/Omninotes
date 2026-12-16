@@ -53,6 +53,7 @@ impl Spring {
     }
 }
 
+#[cfg(test)]
 pub fn ease_out_cubic(t: f32) -> f32 {
     let u = 1.0 - t.clamp(0.0, 1.0);
     1.0 - u * u * u

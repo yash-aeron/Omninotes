@@ -21,8 +21,8 @@ Omninotes is a native Windows desktop note-taking, PDF annotation, and local AI 
   </tr>
   <tr>
     <td width="50%">
-      <strong>Header pen popover and multi-page selection</strong><br />
-      <img src="docs/screenshots/pen-popover-and-select.png" alt="Pen style popover and Select mode in the pages drawer" />
+      <strong>Color wheel, page groups, and multi-page actions</strong><br />
+      <img src="docs/screenshots/pen-popover-and-select.png" alt="Pen sub-toolbar with HSV color wheel and collapsible PDF page group" />
     </td>
     <td width="50%">
       <strong>Local AI assistant powered by Ollama</strong><br />
@@ -35,9 +35,9 @@ Omninotes is a native Windows desktop note-taking, PDF annotation, and local AI 
 
 ### Stylus ink and annotation tools
 - **Variable-width ribbon ink engine:** Uses exponential moving average streamline smoothing and normal-vector offsets rendered as GPU triangle-strip meshes (`src/engine/ink.rs`).
-- **Five ink brushes:** Ballpoint, Fountain, Calligraphy, Brush, and translucent Highlighter, plus segment-accurate Eraser and toggleable scribble-to-erase zig-zag gestures.
-- **Auto-shape snapping and lasso selection:** Recognizes lines, arrows, rectangles, circles, and triangles in real time; the freeform lasso scales, recolors, widens, duplicates, deletes, or saves selections as reusable custom elements.
-- **Study and presentation modes:** Active-recall Study Tape strips (click to hide or reveal), fading Laser Pointer, 2.4x Zoom Writing Box, rotatable straightedge ruler, inline text/code/image blocks, Leitner spaced-repetition flashcards (`src/ui/flashcards.rs`), and 11 paper templates across 5 page themes.
+- **Brushes, color wheel, and dual-mode eraser:** Ballpoint, Fountain, Calligraphy, Brush, and translucent Highlighter paired with an HSV Color Wheel picker, Standard (segment-splitting) and Whole-Stroke erasers, and toggleable scribble-to-erase gestures.
+- **Draw and Hold snapping and unified lasso:** Hold at the end of a stroke (`550 ms`) to snap into a live adjustable Line, Circle, Rectangle, or Triangle; circle handwriting, typed text blocks, code blocks, images, or stickers with the dashed Lasso tool to move, proportionally resize via 4 corner handles, recolor, duplicate, or delete (`Delete`/`Backspace`).
+- **Study and presentation modes:** Active-recall Study Tape strips (click to hide or reveal), fading Laser Pointer, 2.4x Zoom Writing Box, rotatable straightedge ruler, auto-focused inline Text Boxes, 1-click Image insertion, Leitner spaced-repetition flashcards (`src/ui/flashcards.rs`), and 11 paper templates across 5 page themes.
 
 ### PDF rendering, large-book import, and selective export
 - **Native Windows PDF rasterizer:** Uses `Windows.Data.Pdf` in-process via WinRT (`InMemoryRandomAccessStream` in an STA worker thread) so embedded JPEG/Flate images, fonts, equations, and vector diagrams render crisply on both the editor canvas and page thumbnails. Maintains LRU caches of 16 full-resolution pages (`1400 px`) and 48 drawer thumbnails (`180 px`) with adjacent-page prefetching (`src/engine/pdf_render.rs`).
@@ -46,9 +46,9 @@ Omninotes is a native Windows desktop note-taking, PDF annotation, and local AI 
 - **Export formats:** Export full notebooks or multi-page selections (`Select` -> `Export PDF`) as PDFs preserving rendered PDF page backings, pasted images, and vector ink annotations (`src/engine/export.rs`), or export single pages to SVG, PNG (`src/engine/raster.rs`), and Markdown.
 
 ### Workspace layout and theme system
-- **Two-row docked header and slim footer:** Keeps the writing canvas clear of floating toolbars. Row 1 handles library return, drawer toggle, notebook tabs, undo/redo, theme switch, assistant drawer, and export/tool menus; Row 2 holds the centered 7-tool stylus strip, 3 ink quick-dots, stroke weight indicator, and downward contextual popovers (`src/ui/toolbar.rs`).
+- **Two-row editorial header and contextual sub-toolbar:** Row 1 holds Library navigation and notebook tabs; Row 2 provides clean icon controls for Lasso, Pen, Eraser, Text, Image, Shapes, Study Tape, Laser, Hand, and Tools alongside Add Page, Export, and overflow menus. Active drawing tools surface a centered horizontal pill above the canvas, paired with a floating top-left Undo/Redo pill (`src/ui/toolbar.rs`).
 - **Editorial theme pair:** Defaults to Paper Light (`#FFFCF0` primary, `#F2F0E5` secondary, `#BC5215` terracotta accent) and includes Ink Dark (`#100F0F` primary, `#1C1B1A` secondary, `#DA702C` accent) using Windows `Segoe UI`, `Georgia`, and `Cascadia Mono` typography (`src/ui/theme.rs`).
-- **Virtualized pages drawer:** Displays Grid, List, and Outline views built for multi-hundred-page books, alongside a `Go to Page #` jump input, page tags, pin/duplicate/reorder actions, and password-locked notebooks using 100,000-round salted SHA-256 hashes (`src/ui/pages_panel.rs`).
+- **Virtualized pages drawer with collapsible groups:** Displays Grid, List, and Bookmarked views for multi-hundred-page books, auto-grouped PDF book sets, browser-style collapsible `PageGroup` headers, batch multi-page `Group`, `Export PDF`, and `Delete` actions, a `Go to Page #` jump box, and password-locked notebooks using 100,000-round salted SHA-256 hashes (`src/ui/pages_panel.rs`).
 
 ### Local AI and MCP hub
 - **Ollama and OpenAI-compatible endpoints:** Connects to Ollama at `http://localhost:11434` (`/api/tags`, `/api/generate`) or OpenAI-compatible local servers such as LM Studio and `llama-server` at `http://localhost:1234/v1` (`/v1/models`, `/v1/chat/completions`).

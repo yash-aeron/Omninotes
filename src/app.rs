@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::engine::export::{
     export_notebook_to_pdf, export_page_to_markdown, export_page_to_png, export_page_to_svg,
 };
+use crate::engine::lasso::delete_selection;
 use crate::engine::mcp::{
     built_in_tools, create_server_config, execute_builtin_tool, load_mcp_servers,
     save_mcp_servers, BuiltInOutcome, McpAsyncResult, McpAsyncWorker, McpToolInfo,
@@ -24,9 +25,9 @@ use crate::engine::security::{
 use crate::engine::storage::{load_workspace, resolve_pdf_path, save_workspace, store_pdf_copy};
 use crate::history::{PageContentState, PageHistory};
 use crate::model::{
-    now_ms, CustomElement, ImageElement, Notebook, Page, PageSnapshot, PaperPattern, PaperTheme,
-    PenType, Section, ShapeKind, StickerElement, StickerKind, StrokeStyle, TextBlock, UiTheme,
-    ViewMode, WorkspaceData,
+    now_ms, CustomElement, ImageElement, Notebook, Page, PageGroup, PageSnapshot, PaperPattern,
+    PaperTheme, PenType, Section, ShapeKind, StickerElement, StickerKind, StrokeStyle, TextBlock,
+    UiTheme, ViewMode, WorkspaceData,
 };
 use crate::ui::ai_panel::{show_ai_panel, AiPanelAction, AiPanelState};
 use crate::ui::canvas::{show_stylus_canvas, CanvasEvent, CanvasUiState};
@@ -40,10 +41,14 @@ use crate::ui::modals::{
     CommandPaletteState, HistoryModalAction, McpModalAction, McpModalState, TimeLapseState,
 };
 use crate::ui::motion::Spring;
-use crate::ui::pages_panel::{show_pages_panel, PagesPanelAction, PagesPanelState};
+use crate::ui::pages_panel::{
+    show_pages_panel, PagesPanelAction, PagesPanelState, GROUP_SWATCHES,
+};
 use crate::ui::sidebar::{show_notebook_sidebar, SidebarAction, SidebarState};
 use crate::ui::theme::{apply_studio_theme, capsule_colors, install_editorial_fonts, ACCENT};
-use crate::ui::toolbar::{show_editor_header, ToolbarAction, ToolbarUiState};
+use crate::ui::toolbar::{
+    show_editor_header, show_floating_undo_redo_pill, ToolbarAction, ToolbarUiState,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppScreen {
@@ -141,7 +146,7 @@ impl OmninotesApp {
             style: StrokeStyle::default(),
             shape_kind: ShapeKind::Rectangle,
             show_sidebar: false,
-            show_pages_panel: true,
+            show_pages_panel: false,
             show_layers: false,
             show_ai_panel: false,
             show_history_modal: false,
@@ -164,7 +169,7 @@ impl OmninotesApp {
             mcp_modal: McpModalState::new(servers),
             builtin_tools: built_in_tools(),
 
-            pages_drawer_spring: Spring::drawer(248.0),
+            pages_drawer_spring: Spring::drawer(0.0),
             ai_drawer_spring: Spring::drawer(0.0),
 
             ollama: OllamaClient::spawn(),
@@ -385,10 +390,23 @@ impl OmninotesApp {
                 } => {
                     self.pdf_import_status = None;
                     match result {
-                        Ok(pages) => {
+                        Ok(mut pages) => {
                             let count = pages.len();
                             if into_current_notebook {
                                 let sec = self.active_nb_mut().active_section_mut();
+                                if count > 1 {
+                                    let grp = PageGroup {
+                                        id: Uuid::new_v4().to_string(),
+                                        name: title.clone(),
+                                        color: GROUP_SWATCHES
+                                            [sec.page_groups.len() % GROUP_SWATCHES.len()],
+                                        collapsed: false,
+                                    };
+                                    for p in &mut pages {
+                                        p.group_id = Some(grp.id.clone());
+                                    }
+                                    sec.page_groups.push(grp);
+                                }
                                 let insert_at = (sec.active_page_index + 1).min(sec.pages.len());
                                 for (offset, p) in pages.into_iter().enumerate() {
                                     sec.pages.insert(insert_at + offset, p);
@@ -400,11 +418,25 @@ impl OmninotesApp {
                                 self.set_toast(format!("Imported {count} PDF page(s)"));
                             } else {
                                 let now = now_ms();
+                                let mut groups = Vec::new();
+                                if count > 1 {
+                                    let grp = PageGroup {
+                                        id: Uuid::new_v4().to_string(),
+                                        name: title.clone(),
+                                        color: GROUP_SWATCHES[0],
+                                        collapsed: false,
+                                    };
+                                    for p in &mut pages {
+                                        p.group_id = Some(grp.id.clone());
+                                    }
+                                    groups.push(grp);
+                                }
                                 let sec = Section {
                                     id: Uuid::new_v4().to_string(),
                                     title: "PDF Book".to_string(),
                                     pages,
                                     active_page_index: 0,
+                                    page_groups: groups,
                                 };
                                 let nb = Notebook {
                                     id: Uuid::new_v4().to_string(),
@@ -497,8 +529,12 @@ impl OmninotesApp {
                 self.show_layers = false;
                 return;
             }
-            if self.toolbar_state.open_popover.is_some() {
+            if self.toolbar_state.show_color_wheel || self.toolbar_state.show_pen_settings {
                 self.toolbar_state.close_popover();
+                return;
+            }
+            if !self.canvas_state.selection.is_empty() {
+                self.canvas_state.selection.clear();
                 return;
             }
         }
@@ -634,6 +670,19 @@ impl OmninotesApp {
                 if ctx.input(|i| i.key_pressed(Key::End)) {
                     self.canvas_state.pan.y = min_y;
                 }
+                if (ctx.input(|i| i.key_pressed(Key::Delete))
+                    || ctx.input(|i| i.key_pressed(Key::Backspace)))
+                    && !self.canvas_state.selection.is_empty()
+                {
+                    let sel = std::mem::take(&mut self.canvas_state.selection);
+                    let before = PageContentState::capture(self.active_page());
+                    let page = self.active_page_mut();
+                    delete_selection(page, &sel);
+                    page.touch();
+                    let pid = page.id.clone();
+                    self.history.push(&pid, before);
+                    self.mark_dirty();
+                }
             }
         }
         if !wants_kb && !ctrl {
@@ -672,7 +721,7 @@ impl OmninotesApp {
             self.style.size = pen.default_size();
         }
         if pen != PenType::Lasso {
-            self.canvas_state.selected_stroke_ids.clear();
+            self.canvas_state.selection.clear();
         }
     }
 
@@ -1237,6 +1286,11 @@ impl OmninotesApp {
                     !self.workspace.settings.scribble_to_erase;
                 self.mark_dirty();
             }
+            ToolbarAction::ToggleStrokeEraser => {
+                self.workspace.settings.stroke_eraser_mode =
+                    !self.workspace.settings.stroke_eraser_mode;
+                self.mark_dirty();
+            }
             ToolbarAction::ToggleReadOnly => {
                 self.read_only_mode = !self.read_only_mode;
             }
@@ -1623,17 +1677,14 @@ impl eframe::App for OmninotesApp {
             AppScreen::Editor => {
                 let ui_theme = self.workspace.settings.ui_theme;
                 let view_mode = self.workspace.settings.view_mode;
+                let mut overlay_rects: Vec<Rect> = Vec::new();
                 let mut overlay_hovered = false;
 
                 if !self.is_focus_mode {
-                    let page_id = self.active_page().id.clone();
-                    let can_undo = self.history.can_undo(&page_id);
-                    let can_redo = self.history.can_redo(&page_id);
-
                     let mut page_clone = self.active_page().clone();
                     let mut quick_colors = self.workspace.settings.quick_colors;
                     let quick_sizes = self.workspace.settings.quick_sizes;
-                    let (hdr_act, hdr_pop_hovered) = show_editor_header(
+                    let (hdr_act, hdr_rects) = show_editor_header(
                         ctx,
                         ui_theme,
                         &self.workspace.notebooks,
@@ -1645,12 +1696,11 @@ impl eframe::App for OmninotesApp {
                         self.canvas_state.laser_trail_mode,
                         self.workspace.settings.auto_snap_shapes,
                         self.workspace.settings.scribble_to_erase,
+                        self.workspace.settings.stroke_eraser_mode,
                         self.read_only_mode,
                         self.canvas_state.ruler_enabled,
                         self.canvas_state.zoom_window_open,
                         view_mode,
-                        can_undo,
-                        can_redo,
                         self.show_pages_panel,
                         self.show_ai_panel,
                         &mut quick_colors,
@@ -1658,7 +1708,7 @@ impl eframe::App for OmninotesApp {
                         &self.workspace.custom_elements,
                         &mut self.toolbar_state,
                     );
-                    overlay_hovered |= hdr_pop_hovered;
+                    overlay_rects.extend(hdr_rects);
                     if quick_colors != self.workspace.settings.quick_colors {
                         self.workspace.settings.quick_colors = quick_colors;
                         self.mark_dirty();
@@ -1728,6 +1778,7 @@ impl eframe::App for OmninotesApp {
                                 ctx,
                                 pages_w,
                                 &sec.pages,
+                                &sec.page_groups,
                                 sec.active_page_index,
                                 &self.canvas_state.pdf_thumbs,
                                 &mut self.pdf_renderer,
@@ -1799,22 +1850,198 @@ impl eframe::App for OmninotesApp {
                                     self.mark_dirty();
                                 }
                             }
-                            PagesPanelAction::AddTagToActive(tag) => {
-                                let page = self.active_page_mut();
-                                if !page.tags.iter().any(|t| t == &tag) {
-                                    page.tags.push(tag);
+                            PagesPanelAction::DeleteSelectedPages(indices) => {
+                                let mut removed_ids = Vec::new();
+                                {
+                                    let sec = self.active_nb_mut().active_section_mut();
+                                    let remaining = sec.pages.len().saturating_sub(indices.len());
+                                    if remaining >= 1 && !indices.is_empty() {
+                                        let mut sorted = indices;
+                                        sorted.sort_unstable();
+                                        sorted.dedup();
+                                        for &idx in sorted.iter().rev() {
+                                            if idx < sec.pages.len() && sec.pages.len() > 1 {
+                                                let rem = sec.pages.remove(idx);
+                                                removed_ids.push(rem.id);
+                                            }
+                                        }
+                                        if sec.active_page_index >= sec.pages.len() {
+                                            sec.active_page_index = sec.pages.len() - 1;
+                                        }
+                                        // Prune empty groups
+                                        sec.page_groups.retain(|g| {
+                                            sec.pages
+                                                .iter()
+                                                .any(|p| p.group_id.as_deref() == Some(&g.id))
+                                        });
+                                    }
+                                }
+                                if !removed_ids.is_empty() {
+                                    let count = removed_ids.len();
+                                    for pid in removed_ids {
+                                        self.history.clear(&pid);
+                                    }
+                                    self.canvas_state.pan = Vec2::ZERO;
+                                    self.mark_dirty();
+                                    self.set_toast(format!("Deleted {count} selected page(s)"));
+                                }
+                            }
+                            PagesPanelAction::AddTagToPage(idx, tag) => {
+                                let sec = self.active_nb_mut().active_section_mut();
+                                if let Some(page) = sec.pages.get_mut(idx) {
+                                    if !page.tags.iter().any(|t| t == &tag) {
+                                        page.tags.push(tag);
+                                        page.touch();
+                                        self.mark_dirty();
+                                    }
+                                }
+                            }
+                            PagesPanelAction::RemoveTagFromPage(idx, tag) => {
+                                let sec = self.active_nb_mut().active_section_mut();
+                                if let Some(page) = sec.pages.get_mut(idx) {
+                                    page.tags.retain(|t| t != &tag);
                                     page.touch();
                                     self.mark_dirty();
                                 }
                             }
-                            PagesPanelAction::RemoveTagFromActive(tag) => {
-                                let page = self.active_page_mut();
-                                page.tags.retain(|t| t != &tag);
-                                page.touch();
-                                self.mark_dirty();
-                            }
                             PagesPanelAction::ExportSelectedPdf(indices) => {
                                 self.export_selected_pages_pdf_dialog(&indices);
+                            }
+                            PagesPanelAction::GroupSelectedPages {
+                                indices,
+                                name,
+                                color,
+                            } => {
+                                let grp = PageGroup {
+                                    id: Uuid::new_v4().to_string(),
+                                    name: name.clone(),
+                                    color,
+                                    collapsed: false,
+                                };
+                                let sec = self.active_nb_mut().active_section_mut();
+                                for &idx in &indices {
+                                    if let Some(p) = sec.pages.get_mut(idx) {
+                                        p.group_id = Some(grp.id.clone());
+                                    }
+                                }
+                                sec.page_groups.push(grp);
+                                self.mark_dirty();
+                                self.set_toast(format!(
+                                    "Grouped {} pages into '{}'",
+                                    indices.len(),
+                                    name
+                                ));
+                            }
+                            PagesPanelAction::GroupAllPdfPages => {
+                                let sec = self.active_nb_mut().active_section_mut();
+                                let mut created = 0usize;
+                                let mut by_name: std::collections::HashMap<String, String> =
+                                    std::collections::HashMap::new();
+                                for p in &mut sec.pages {
+                                    if p.group_id.is_none() {
+                                        if let Some(ref pdf) = p.pdf_backing {
+                                            let gid = if let Some(existing) =
+                                                by_name.get(&pdf.pdf_name)
+                                            {
+                                                existing.clone()
+                                            } else {
+                                                let col = GROUP_SWATCHES
+                                                    [sec.page_groups.len() % GROUP_SWATCHES.len()];
+                                                let g = PageGroup {
+                                                    id: Uuid::new_v4().to_string(),
+                                                    name: pdf.pdf_name.clone(),
+                                                    color: col,
+                                                    collapsed: false,
+                                                };
+                                                let id = g.id.clone();
+                                                sec.page_groups.push(g);
+                                                by_name.insert(pdf.pdf_name.clone(), id.clone());
+                                                created += 1;
+                                                id
+                                            };
+                                            p.group_id = Some(gid);
+                                        }
+                                    }
+                                }
+                                if created > 0 {
+                                    self.mark_dirty();
+                                    self.set_toast(format!("Grouped {created} PDF book(s)"));
+                                }
+                            }
+                            PagesPanelAction::ToggleGroupCollapse(gid) => {
+                                let sec = self.active_nb_mut().active_section_mut();
+                                if let Some(g) = sec.page_groups.iter_mut().find(|g| g.id == gid) {
+                                    g.collapsed = !g.collapsed;
+                                    self.mark_dirty();
+                                }
+                            }
+                            PagesPanelAction::RenameGroup(gid, new_name) => {
+                                let sec = self.active_nb_mut().active_section_mut();
+                                if let Some(g) = sec.page_groups.iter_mut().find(|g| g.id == gid) {
+                                    g.name = new_name;
+                                    self.mark_dirty();
+                                }
+                            }
+                            PagesPanelAction::UngroupPages(gid) => {
+                                let sec = self.active_nb_mut().active_section_mut();
+                                for p in &mut sec.pages {
+                                    if p.group_id.as_deref() == Some(&gid) {
+                                        p.group_id = None;
+                                    }
+                                }
+                                sec.page_groups.retain(|g| g.id != gid);
+                                self.mark_dirty();
+                            }
+                            PagesPanelAction::DeleteGroupPages(gid) => {
+                                let mut removed_ids = Vec::new();
+                                {
+                                    let sec = self.active_nb_mut().active_section_mut();
+                                    let keep_count = sec
+                                        .pages
+                                        .iter()
+                                        .filter(|p| p.group_id.as_deref() != Some(&gid))
+                                        .count();
+                                    if keep_count >= 1 {
+                                        for p in &sec.pages {
+                                            if p.group_id.as_deref() == Some(&gid) {
+                                                removed_ids.push(p.id.clone());
+                                            }
+                                        }
+                                        sec.pages.retain(|p| p.group_id.as_deref() != Some(&gid));
+                                        sec.page_groups.retain(|g| g.id != gid);
+                                        if sec.active_page_index >= sec.pages.len() {
+                                            sec.active_page_index = sec.pages.len() - 1;
+                                        }
+                                    }
+                                }
+                                if !removed_ids.is_empty() {
+                                    for pid in removed_ids {
+                                        self.history.clear(&pid);
+                                    }
+                                    self.canvas_state.pan = Vec2::ZERO;
+                                    self.mark_dirty();
+                                }
+                            }
+                            PagesPanelAction::ExportGroupPdf(gid) => {
+                                let indices: Vec<usize> = self
+                                    .active_nb()
+                                    .active_section()
+                                    .pages
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, p)| p.group_id.as_deref() == Some(&gid))
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                if !indices.is_empty() {
+                                    self.export_selected_pages_pdf_dialog(&indices);
+                                }
+                            }
+                            PagesPanelAction::AssignPageGroup(idx, maybe_gid) => {
+                                let sec = self.active_nb_mut().active_section_mut();
+                                if let Some(p) = sec.pages.get_mut(idx) {
+                                    p.group_id = maybe_gid;
+                                    self.mark_dirty();
+                                }
                             }
                             PagesPanelAction::OpenAddPageModal => self.open_add_page_modal(),
                             PagesPanelAction::ImportPdf => self.import_pdf_into_current_notebook(),
@@ -2039,12 +2266,30 @@ impl eframe::App for OmninotesApp {
                 // Canvas rect remaining after top header, docked footer, and open side drawers
                 let canvas_rect = ctx.available_rect();
 
-                // Close active toolbar popover when the user clicks directly onto the canvas
+                // Goodnotes-style floating Undo / Redo pill anchored top-left over the canvas
+                if !self.is_focus_mode {
+                    let page_id = self.active_page().id.clone();
+                    let can_undo = self.history.can_undo(&page_id);
+                    let can_redo = self.history.can_redo(&page_id);
+                    let (ur_act, ur_rect) =
+                        show_floating_undo_redo_pill(ctx, canvas_rect, ui_theme, can_undo, can_redo);
+                    overlay_rects.push(ur_rect);
+                    if let Some(a) = ur_act {
+                        self.handle_toolbar_action(a);
+                    }
+                }
+
+                let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
+                let pointer_over_overlay = pointer_pos
+                    .is_some_and(|p| overlay_rects.iter().any(|r| r.contains(p)));
+                overlay_hovered |= pointer_over_overlay;
+
+                // Only close floating Color Wheel / Pen Settings popovers when clicking directly on canvas outside all overlays
                 if !overlay_hovered
-                    && self.toolbar_state.open_popover.is_some()
+                    && (self.toolbar_state.show_color_wheel || self.toolbar_state.show_pen_settings)
                     && ctx.input(|i| i.pointer.primary_pressed())
                 {
-                    if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                    if let Some(p) = pointer_pos {
                         if canvas_rect.contains(p) {
                             self.toolbar_state.close_popover();
                         }
@@ -2055,6 +2300,7 @@ impl eframe::App for OmninotesApp {
                 let modal_open = self.any_modal_open() || overlay_hovered || self.pdf_import_status.is_some();
                 let scribble_erase = self.workspace.settings.scribble_to_erase;
                 let auto_snap = self.workspace.settings.auto_snap_shapes;
+                let stroke_eraser = self.workspace.settings.stroke_eraser_mode;
                 let read_only = self.read_only_mode;
 
                 egui::CentralPanel::default()
@@ -2080,6 +2326,7 @@ impl eframe::App for OmninotesApp {
                             view_mode,
                             auto_snap,
                             scribble_erase,
+                            stroke_eraser,
                             read_only,
                             modal_open,
                             tl_progress,

@@ -418,6 +418,66 @@ pub fn is_point_near_stroke(x: f32, y: f32, stroke: &Stroke, radius: f32) -> boo
     false
 }
 
+/// Segment-level Standard Eraser: splits a stroke where points fall within the eraser circle,
+/// returning `None` if untouched or `Some(fragments)` containing the surviving stroke runs.
+pub fn erase_stroke_segments(stroke: &Stroke, x: f32, y: f32, radius: f32) -> Option<Vec<Stroke>> {
+    if !is_point_near_stroke(x, y, stroke, radius) {
+        return None;
+    }
+    let threshold = radius + stroke.style.size * 0.55;
+    let mut fragments: Vec<Stroke> = Vec::new();
+    let mut cur: Vec<Point> = Vec::new();
+
+    for (idx, &pt) in stroke.points.iter().enumerate() {
+        let d_pt = ((pt.x - x).powi(2) + (pt.y - y).powi(2)).sqrt();
+        let seg_cut = if idx > 0 {
+            let prev = stroke.points[idx - 1];
+            dist_point_to_segment(x, y, prev.x, prev.y, pt.x, pt.y) <= threshold
+        } else {
+            false
+        };
+
+        if d_pt <= threshold {
+            if cur.len() >= 2 {
+                fragments.push(Stroke {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    layer_id: stroke.layer_id.clone(),
+                    points: std::mem::take(&mut cur),
+                    style: stroke.style.clone(),
+                    created_at: stroke.created_at,
+                });
+            } else {
+                cur.clear();
+            }
+        } else {
+            if seg_cut && cur.len() >= 2 {
+                fragments.push(Stroke {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    layer_id: stroke.layer_id.clone(),
+                    points: std::mem::take(&mut cur),
+                    style: stroke.style.clone(),
+                    created_at: stroke.created_at,
+                });
+            } else if seg_cut {
+                cur.clear();
+            }
+            cur.push(pt);
+        }
+    }
+
+    if cur.len() >= 2 {
+        fragments.push(Stroke {
+            id: uuid::Uuid::new_v4().to_string(),
+            layer_id: stroke.layer_id.clone(),
+            points: cur,
+            style: stroke.style.clone(),
+            created_at: stroke.created_at,
+        });
+    }
+
+    Some(fragments)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +523,20 @@ mod tests {
         // Midpoint is far from both endpoints (100px away) yet directly on the segment
         assert!(is_point_near_stroke(100.0, 2.0, &stroke, 8.0));
         assert!(!is_point_near_stroke(100.0, 40.0, &stroke, 8.0));
+    }
+
+    #[test]
+    fn standard_segment_eraser_splits_stroke_in_middle() {
+        let pts: Vec<Point> = (0..=10)
+            .map(|i| Point::new(i as f32 * 20.0, 100.0, 0.6, i as u64 * 10))
+            .collect();
+        let s = Stroke::new("layer-2", pts, StrokeStyle::default());
+        assert!(erase_stroke_segments(&s, 500.0, 500.0, 14.0).is_none());
+
+        let frags =
+            erase_stroke_segments(&s, 100.0, 100.0, 18.0).expect("middle hit splits stroke");
+        assert_eq!(frags.len(), 2);
+        assert!(frags[0].points.last().unwrap().x < 100.0);
+        assert!(frags[1].points.first().unwrap().x > 100.0);
     }
 }
