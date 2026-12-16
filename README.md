@@ -4,29 +4,29 @@ Omninotes is a native Windows desktop note-taking, PDF annotation, and local AI 
 
 **Latest Release:** [Omninotes v2.4.0](https://github.com/yash-aeron/Omninotes/releases/latest) | **License:** [MIT](LICENSE) | **Platform:** Windows 10/11 (x64)
 
-![Omninotes clutter-free editor with Goodnotes-style illustrated tool icons and Pen sub-toolbar](docs/screenshots/editor-light-pdf.png)
+![Omninotes Paper Light PDF editor showing Goodnotes-style illustrated toolbar, Pen sub-toolbar, and margin annotation](docs/screenshots/editor-light-pdf.png)
 
 ## Screenshots
 
 <table>
   <tr>
     <td width="50%">
-      <strong>Notebook shelf with custom O/N pencil logo</strong><br />
-      <img src="docs/screenshots/library.png" alt="Omninotes library shelf with custom O/N pencil squircle logo" />
+      <strong>Notebook library in Paper Light with folders and custom logo</strong><br />
+      <img src="docs/screenshots/library.png" alt="Omninotes Paper Light notebook shelf displaying six cloth-bound notebooks, folder tabs, search bar, and custom O/N pencil logo" />
     </td>
     <td width="50%">
-      <strong>Precision Zoom 2.4x, Straightedge Ruler &amp; Code Block over PDF</strong><br />
-      <img src="docs/screenshots/editor-dark-annotated.png" alt="Precision Zoom Writing Box rendering 2.4x magnified PDF graph behind ink alongside Ruler and Code Block" />
+      <strong>Collapsible page groups and visual stickers picker</strong><br />
+      <img src="docs/screenshots/pages-and-stickers.png" alt="Omninotes virtualized Pages drawer showing color-coded collapsible page groups with PDF thumbnails alongside the 3-column Stickers and Elements picker" />
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <strong>Unified Lasso selection across text, sticky notes &amp; ink</strong><br />
-      <img src="docs/screenshots/pen-popover-and-select.png" alt="Unified Lasso selection box with corner resize handles and floating action bar around text, sticky note, and ink" />
+      <strong>Ink Dark studio with 2.4x Precision Zoom Writing Box</strong><br />
+      <img src="docs/screenshots/editor-dark-annotated.png" alt="Omninotes Ink Dark studio with 2.4x Precision Zoom Writing Box magnifying a calculus equation and ink annotations at 1:1 fidelity" />
     </td>
     <td width="50%">
-      <strong>Local AI assistant powered by llama.cpp &amp; Nanbeige 4.3</strong><br />
-      <img src="docs/screenshots/ai-assistant.png" alt="Local AI Assistant connected to llama.cpp server running Nanbeige 4.3" />
+      <strong>Local AI assistant powered by llama.cpp and Nanbeige 4.3</strong><br />
+      <img src="docs/screenshots/ai-assistant.png" alt="Omninotes Local AI Assistant connected to llama.cpp server on port 8081 running Nanbeige 4.3-3B GGUF summarizing the active PDF page" />
     </td>
   </tr>
 </table>
