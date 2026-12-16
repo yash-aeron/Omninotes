@@ -1,6 +1,6 @@
 [package]
 name = "omninotes"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 description = "Pure Rust stylus-first AI notes studio with pressure-sensitive ink, GoodNotes-style stationery, PDF annotation/export, and offline Ollama/MCP intelligence"
 authors = ["yash-aeron"]
