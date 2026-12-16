@@ -26,7 +26,7 @@ impl Default for AiPanelState {
             prompt_input: String::new(),
             messages: vec![ChatMessage {
                 is_user: false,
-                content: "Local AI Second Brain ready. Connect to Ollama (`http://localhost:11434`) to transcribe handwritten ink via Vision models (moondream / llava) or synthesize notes with Llama 3.2.".to_string(),
+                content: "Local AI Second Brain ready. Connect to Ollama (`http://localhost:11434`) to transcribe handwritten ink via Vision models (moondream / llava) or generate flashcards with Llama 3.2.".to_string(),
                 model: None,
                 timestamp: 0,
             }],
@@ -41,6 +41,7 @@ pub enum AiPanelAction {
     RunMode(AiMode),
     SendPrompt(String),
     StampTextToCanvas(String),
+    ImportFlashcardsFromText(String),
     OpenMcpHub,
     Close,
 }
@@ -49,13 +50,14 @@ pub fn show_ai_panel(
     ctx: &egui::Context,
     page: &mut Page,
     ollama_host: &mut String,
+    allow_remote_ollama: &mut bool,
     state: &mut AiPanelState,
 ) -> AiPanelAction {
     let mut action = AiPanelAction::None;
 
     egui::SidePanel::right("ai_second_brain_panel")
         .resizable(true)
-        .default_width(340.0)
+        .default_width(345.0)
         .min_width(280.0)
         .max_width(480.0)
         .frame(
@@ -68,7 +70,7 @@ pub fn show_ai_panel(
             ui.horizontal(|ui| {
                 ui.label(RichText::new("AI Second Brain").strong().size(15.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").clicked() {
+                    if ui.small_button("x").clicked() {
                         action = AiPanelAction::Close;
                     }
                     if ui.small_button("MCP Hub").clicked() {
@@ -84,7 +86,7 @@ pub fn show_ai_panel(
                 None => (WARN, "Not Checked"),
             };
             ui.horizontal(|ui| {
-                ui.colored_label(badge_col, format!("● {badge_text}"));
+                ui.colored_label(badge_col, format!("* {badge_text}"));
                 if ui.small_button("Check").clicked() {
                     action = AiPanelAction::CheckOllama;
                 }
@@ -98,6 +100,7 @@ pub fn show_ai_panel(
                         .hint_text("http://localhost:11434"),
                 );
             });
+            ui.checkbox(allow_remote_ollama, "Allow non-localhost Ollama host (opt-in)");
 
             if !state.available_models.is_empty() {
                 ui.horizontal(|ui| {
@@ -116,7 +119,6 @@ pub fn show_ai_panel(
             ui.label(RichText::new(&state.status_message).size(11.0).weak());
             ui.separator();
 
-            // Quick Actions
             ui.label(RichText::new("Quick Canvas Actions").strong().size(12.0));
             ui.horizontal_wrapped(|ui| {
                 for mode in [
@@ -135,13 +137,15 @@ pub fn show_ai_panel(
                 }
             });
 
-            ui.checkbox(&mut state.include_canvas_snapshot, "Attach canvas ink snapshot (Vision OCR)");
+            ui.checkbox(
+                &mut state.include_canvas_snapshot,
+                "Attach canvas ink snapshot (Vision OCR)",
+            );
 
             ui.add_space(6.0);
             ui.separator();
 
-            // Chat History
-            let avail_h = (ui.available_height() - 180.0).max(120.0);
+            let avail_h = (ui.available_height() - 185.0).max(120.0);
             egui::ScrollArea::vertical()
                 .max_height(avail_h)
                 .stick_to_bottom(true)
@@ -170,12 +174,19 @@ pub fn show_ai_panel(
                                 });
                                 ui.label(&msg.content);
                                 if !msg.is_user {
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         if ui.small_button("Copy").clicked() {
                                             ui.ctx().copy_text(msg.content.clone());
                                         }
                                         if ui.small_button("Stamp to Canvas").clicked() {
-                                            action = AiPanelAction::StampTextToCanvas(msg.content.clone());
+                                            action = AiPanelAction::StampTextToCanvas(
+                                                msg.content.clone(),
+                                            );
+                                        }
+                                        if ui.small_button("Save as Flashcards").clicked() {
+                                            action = AiPanelAction::ImportFlashcardsFromText(
+                                                msg.content.clone(),
+                                            );
                                         }
                                     });
                                 }
@@ -186,7 +197,6 @@ pub fn show_ai_panel(
 
             ui.separator();
 
-            // Chat Prompt Input
             ui.horizontal(|ui| {
                 let enter = ui
                     .add(
@@ -204,7 +214,8 @@ pub fn show_ai_panel(
                     )
                     .clicked();
 
-                if (enter || send_clicked) && !state.prompt_input.trim().is_empty() && !state.is_busy {
+                if (enter || send_clicked) && !state.prompt_input.trim().is_empty() && !state.is_busy
+                {
                     let prompt = state.prompt_input.trim().to_string();
                     state.prompt_input.clear();
                     action = AiPanelAction::SendPrompt(prompt);

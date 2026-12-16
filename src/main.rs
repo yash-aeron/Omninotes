@@ -22,8 +22,9 @@ fn load_app_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Omninotes — Pure Rust Stylus & AI Notes Studio")
-        .with_inner_size([1360.0, 880.0])
-        .with_min_inner_size([920.0, 620.0]);
+        .with_inner_size([1240.0, 740.0])
+        .with_min_inner_size([1024.0, 620.0])
+        .with_position([40.0, 24.0]);
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
@@ -31,6 +32,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        persist_window: false,
         ..Default::default()
     };
 

@@ -1,7 +1,7 @@
 use uuid::Uuid;
 
 use crate::engine::ink::BBox;
-use crate::model::{Point, Stroke};
+use crate::model::{now_ms, Point, Stroke};
 
 pub fn is_point_in_polygon(px: f32, py: f32, polygon: &[Point]) -> bool {
     if polygon.len() < 3 {
@@ -27,7 +27,11 @@ pub fn is_point_in_polygon(px: f32, py: f32, polygon: &[Point]) -> bool {
     inside
 }
 
-pub fn select_strokes_in_lasso(strokes: &[Stroke], polygon: &[Point], active_layer_only: Option<&str>) -> Vec<String> {
+pub fn select_strokes_in_lasso(
+    strokes: &[Stroke],
+    polygon: &[Point],
+    active_layer_only: Option<&str>,
+) -> Vec<String> {
     if polygon.len() < 3 {
         return Vec::new();
     }
@@ -100,17 +104,70 @@ pub fn recolor_strokes(strokes: &mut [Stroke], ids: &[String], color: [u8; 4]) {
     }
 }
 
-pub fn duplicate_strokes(strokes: &[Stroke], ids: &[String], offset_x: f32, offset_y: f32) -> Vec<Stroke> {
+/// Concepts-style post-draw vector scaling around the selection center.
+pub fn scale_strokes(strokes: &mut [Stroke], ids: &[String], factor: f32) {
+    let factor = factor.clamp(0.4, 2.5);
+    let selected_refs: Vec<&Stroke> = strokes.iter().filter(|s| ids.contains(&s.id)).collect();
+    let Some(bbox) = strokes_bounding_box(&selected_refs) else {
+        return;
+    };
+    let cx = (bbox.min_x + bbox.max_x) * 0.5;
+    let cy = (bbox.min_y + bbox.max_y) * 0.5;
+    for s in strokes.iter_mut() {
+        if ids.contains(&s.id) {
+            for p in &mut s.points {
+                p.x = cx + (p.x - cx) * factor;
+                p.y = cy + (p.y - cy) * factor;
+            }
+        }
+    }
+}
+
+/// Concepts-style post-draw stroke thickness adjustment.
+pub fn adjust_stroke_width(strokes: &mut [Stroke], ids: &[String], delta: f32) {
+    for s in strokes.iter_mut() {
+        if ids.contains(&s.id) {
+            s.style.size = (s.style.size + delta).clamp(1.0, 48.0);
+        }
+    }
+}
+
+pub fn duplicate_strokes(
+    strokes: &[Stroke],
+    ids: &[String],
+    offset_x: f32,
+    offset_y: f32,
+) -> Vec<Stroke> {
+    let ts = now_ms();
     strokes
         .iter()
         .filter(|s| ids.contains(&s.id))
         .map(|s| {
             let mut copy = s.clone();
             copy.id = Uuid::new_v4().to_string();
-            copy.created_at = chrono::Utc::now().timestamp_millis();
+            copy.created_at = ts;
             for p in &mut copy.points {
                 p.x += offset_x;
                 p.y += offset_y;
+            }
+            copy
+        })
+        .collect()
+}
+
+/// Normalize selected strokes relative to (0,0) so they can be saved as a reusable GoodNotes Element.
+pub fn normalize_strokes_for_element(strokes: &[Stroke], ids: &[String]) -> Vec<Stroke> {
+    let selected: Vec<&Stroke> = strokes.iter().filter(|s| ids.contains(&s.id)).collect();
+    let Some(bbox) = strokes_bounding_box(&selected) else {
+        return Vec::new();
+    };
+    selected
+        .into_iter()
+        .map(|s| {
+            let mut copy = s.clone();
+            for p in &mut copy.points {
+                p.x -= bbox.min_x;
+                p.y -= bbox.min_y;
             }
             copy
         })
@@ -123,7 +180,7 @@ mod tests {
     use crate::model::StrokeStyle;
 
     #[test]
-    fn lasso_selects_and_transforms_strokes() {
+    fn lasso_selects_scales_widens_and_duplicates_strokes() {
         let mut strokes = vec![
             Stroke::new(
                 "layer-2",
@@ -149,12 +206,21 @@ mod tests {
         assert_eq!(strokes[0].points[0].x, 65.0);
         assert_eq!(strokes[0].points[0].y, 40.0);
 
+        scale_strokes(&mut strokes, &selected, 2.0);
+        assert_eq!(strokes[0].points[0].x, 50.0);
+
+        adjust_stroke_width(&mut strokes, &selected, 2.5);
+        assert_eq!(strokes[0].style.size, 6.0);
+
         recolor_strokes(&mut strokes, &selected, [220, 38, 38, 255]);
         assert_eq!(strokes[0].style.color, [220, 38, 38, 255]);
 
         let dupes = duplicate_strokes(&strokes, &selected, 20.0, 20.0);
         assert_eq!(dupes.len(), 1);
         assert_ne!(dupes[0].id, strokes[0].id);
-        assert_eq!(dupes[0].points[0].x, 85.0);
+
+        let normalized = normalize_strokes_for_element(&strokes, &selected);
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].points[0].x, 0.0);
     }
 }

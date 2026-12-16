@@ -2,6 +2,7 @@ use std::path::Path;
 
 use lopdf::Document;
 
+use crate::engine::security::{MAX_PDF_BYTES, MAX_PDF_PAGES};
 use crate::model::{Page, PaperPattern, PaperTheme, PdfPageBacking};
 
 fn extract_media_box(doc: &Document, page_id: lopdf::ObjectId) -> (f32, f32) {
@@ -40,10 +41,22 @@ fn extract_media_box(doc: &Document, page_id: lopdf::ObjectId) -> (f32, f32) {
 
 /// Import a PDF from raw bytes into annotatable Omninotes pages via pure-Rust `lopdf`.
 pub fn import_pdf_bytes(bytes: &[u8], pdf_name: &str) -> Result<Vec<Page>, String> {
+    if bytes.len() > MAX_PDF_BYTES {
+        return Err(format!(
+            "PDF exceeds maximum allowed size ({} MB)",
+            MAX_PDF_BYTES / (1024 * 1024)
+        ));
+    }
     let doc = Document::load_mem(bytes).map_err(|e| format!("Failed to parse PDF: {e}"))?;
     let page_map = doc.get_pages();
     if page_map.is_empty() {
         return Err("PDF contains no pages".to_string());
+    }
+    if page_map.len() > MAX_PDF_PAGES {
+        return Err(format!(
+            "PDF has {} pages, exceeding safety cap of {MAX_PDF_PAGES}",
+            page_map.len()
+        ));
     }
 
     let mut pages = Vec::with_capacity(page_map.len());
@@ -86,6 +99,13 @@ pub fn import_pdf_bytes(bytes: &[u8], pdf_name: &str) -> Result<Vec<Page>, Strin
 }
 
 pub fn import_pdf_file(path: &Path) -> Result<Vec<Page>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Could not stat PDF file: {e}"))?;
+    if meta.len() > MAX_PDF_BYTES as u64 {
+        return Err(format!(
+            "PDF exceeds maximum allowed size ({} MB)",
+            MAX_PDF_BYTES / (1024 * 1024)
+        ));
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("Could not read PDF file: {e}"))?;
     let name = path
         .file_stem()

@@ -1,6 +1,32 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::engine::security::is_loopback_host_url;
+
+pub fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+pub fn format_ts_short(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .map(|ts| {
+            ts.to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%b %d, %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|_| "Recently".to_string())
+}
+
+pub fn format_ts_full(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .map(|ts| {
+            ts.to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%b %d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Point {
     pub x: f32,
@@ -13,9 +39,13 @@ pub struct Point {
 impl Point {
     pub fn new(x: f32, y: f32, pressure: f32, time_ms: u64) -> Self {
         Self {
-            x,
-            y,
-            pressure: pressure.clamp(0.05, 1.0),
+            x: if x.is_finite() { x } else { 0.0 },
+            y: if y.is_finite() { y } else { 0.0 },
+            pressure: if pressure.is_finite() {
+                pressure.clamp(0.05, 1.0)
+            } else {
+                0.5
+            },
             time_ms,
         }
     }
@@ -31,6 +61,8 @@ pub enum PenType {
     Eraser,
     Lasso,
     Shape,
+    Tape,
+    Laser,
     Text,
     Code,
     Pan,
@@ -47,6 +79,8 @@ impl PenType {
             PenType::Eraser => "Eraser",
             PenType::Lasso => "Lasso",
             PenType::Shape => "Shape",
+            PenType::Tape => "Tape",
+            PenType::Laser => "Laser",
             PenType::Text => "Text",
             PenType::Code => "Code",
             PenType::Pan => "Pan",
@@ -141,7 +175,7 @@ impl Stroke {
             layer_id: layer_id.into(),
             points,
             style,
-            created_at: chrono::Utc::now().timestamp_millis(),
+            created_at: now_ms(),
         }
     }
 }
@@ -323,6 +357,179 @@ pub struct ImageElement {
     pub name: String,
 }
 
+/// Notability-style active-recall study tape strip that hides notes until tapped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TapeStrip {
+    pub id: String,
+    pub layer_id: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub color: [u8; 4],
+    pub revealed: bool,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// GoodNotes-style stickers & sticky note elements.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum StickerKind {
+    StickyNoteYellow,
+    StickyNoteBlue,
+    StickyNotePink,
+    StickyNoteMint,
+    BadgeImportant,
+    BadgeTodo,
+    BadgeExam,
+    BadgeIdea,
+    CheckBox,
+    Star,
+    CalloutArrow,
+}
+
+impl StickerKind {
+    pub const ALL: [StickerKind; 11] = [
+        StickerKind::StickyNoteYellow,
+        StickerKind::StickyNoteBlue,
+        StickerKind::StickyNotePink,
+        StickerKind::StickyNoteMint,
+        StickerKind::BadgeImportant,
+        StickerKind::BadgeTodo,
+        StickerKind::BadgeExam,
+        StickerKind::BadgeIdea,
+        StickerKind::CheckBox,
+        StickerKind::Star,
+        StickerKind::CalloutArrow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StickerKind::StickyNoteYellow => "Yellow Sticky",
+            StickerKind::StickyNoteBlue => "Blue Sticky",
+            StickerKind::StickyNotePink => "Pink Sticky",
+            StickerKind::StickyNoteMint => "Mint Sticky",
+            StickerKind::BadgeImportant => "IMPORTANT",
+            StickerKind::BadgeTodo => "TO-DO",
+            StickerKind::BadgeExam => "EXAM TIP",
+            StickerKind::BadgeIdea => "KEY IDEA",
+            StickerKind::CheckBox => "Checklist Box",
+            StickerKind::Star => "Highlight Star",
+            StickerKind::CalloutArrow => "Callout Banner",
+        }
+    }
+
+    pub fn default_size(self) -> (f32, f32) {
+        match self {
+            StickerKind::StickyNoteYellow
+            | StickerKind::StickyNoteBlue
+            | StickerKind::StickyNotePink
+            | StickerKind::StickyNoteMint => (190.0, 140.0),
+            StickerKind::BadgeImportant
+            | StickerKind::BadgeTodo
+            | StickerKind::BadgeExam
+            | StickerKind::BadgeIdea => (118.0, 34.0),
+            StickerKind::CheckBox => (170.0, 36.0),
+            StickerKind::Star => (48.0, 48.0),
+            StickerKind::CalloutArrow => (160.0, 44.0),
+        }
+    }
+
+    pub fn is_editable(self) -> bool {
+        matches!(
+            self,
+            StickerKind::StickyNoteYellow
+                | StickerKind::StickyNoteBlue
+                | StickerKind::StickyNotePink
+                | StickerKind::StickyNoteMint
+                | StickerKind::CheckBox
+                | StickerKind::CalloutArrow
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StickerElement {
+    pub id: String,
+    pub layer_id: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub kind: StickerKind,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub checked: bool,
+}
+
+/// Reusable saved stroke element (GoodNotes Elements collection).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CustomElement {
+    pub id: String,
+    pub name: String,
+    pub strokes: Vec<Stroke>,
+}
+
+/// GoodNotes Study Sets spaced-repetition Leitner flashcard.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Flashcard {
+    pub id: String,
+    pub front: String,
+    pub back: String,
+    pub leitner_box: u8, // 1..=5
+    pub due_at_ms: i64,
+    pub review_count: u32,
+}
+
+impl Flashcard {
+    pub fn new(front: impl Into<String>, back: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            front: front.into(),
+            back: back.into(),
+            leitner_box: 1,
+            due_at_ms: now_ms(),
+            review_count: 0,
+        }
+    }
+
+    pub fn is_due(&self, now: i64) -> bool {
+        self.due_at_ms <= now
+    }
+
+    pub fn rate_again(&mut self, now: i64) {
+        self.leitner_box = 1;
+        self.review_count += 1;
+        self.due_at_ms = now + 60_000; // 1 minute
+    }
+
+    pub fn rate_good(&mut self, now: i64) {
+        self.leitner_box = (self.leitner_box + 1).min(5);
+        self.review_count += 1;
+        let days: i64 = match self.leitner_box {
+            1 => 0,
+            2 => 1,
+            3 => 3,
+            4 => 7,
+            _ => 14,
+        };
+        self.due_at_ms = now + days.max(1) * 86_400_000;
+    }
+
+    pub fn rate_easy(&mut self, now: i64) {
+        self.leitner_box = (self.leitner_box + 2).min(5);
+        self.review_count += 1;
+        let days: i64 = match self.leitner_box {
+            1..=2 => 2,
+            3 => 5,
+            4 => 10,
+            _ => 21,
+        };
+        self.due_at_ms = now + days * 86_400_000;
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CanvasLayer {
     pub id: String,
@@ -388,6 +595,10 @@ pub struct Page {
     pub code_blocks: Vec<CodeBlock>,
     pub images: Vec<ImageElement>,
     #[serde(default)]
+    pub tape_strips: Vec<TapeStrip>,
+    #[serde(default)]
+    pub stickers: Vec<StickerElement>,
+    #[serde(default)]
     pub ai_transcription: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -401,7 +612,7 @@ pub struct Page {
 
 impl Page {
     pub fn new(title: impl Into<String>, pattern: PaperPattern, theme: PaperTheme) -> Self {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = now_ms();
         Self {
             id: Uuid::new_v4().to_string(),
             title: title.into(),
@@ -416,6 +627,8 @@ impl Page {
             text_blocks: Vec::new(),
             code_blocks: Vec::new(),
             images: Vec::new(),
+            tape_strips: Vec::new(),
+            stickers: Vec::new(),
             ai_transcription: None,
             tags: Vec::new(),
             pinned: false,
@@ -433,7 +646,7 @@ impl Page {
     }
 
     pub fn touch(&mut self) {
-        self.updated_at = chrono::Utc::now().timestamp_millis();
+        self.updated_at = now_ms();
     }
 }
 
@@ -461,6 +674,12 @@ pub struct Notebook {
     pub id: String,
     pub title: String,
     pub color: [u8; 4],
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub lock_hash: Option<String>,
+    #[serde(default)]
+    pub flashcards: Vec<Flashcard>,
     pub sections: Vec<Section>,
     pub active_section_id: String,
     pub created_at: i64,
@@ -474,7 +693,7 @@ impl Notebook {
         pattern: PaperPattern,
         theme: PaperTheme,
     ) -> Self {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = now_ms();
         let page = Page::new("Untitled Note", pattern, theme);
         let section = Section::new("Notes", page);
         let active_section_id = section.id.clone();
@@ -482,11 +701,18 @@ impl Notebook {
             id: Uuid::new_v4().to_string(),
             title: title.into(),
             color,
+            folder: "General".to_string(),
+            lock_hash: None,
+            flashcards: Vec::new(),
             sections: vec![section],
             active_section_id,
             created_at: now,
             updated_at: now,
         }
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.lock_hash.is_some()
     }
 
     pub fn total_pages(&self) -> usize {
@@ -522,15 +748,39 @@ pub enum UiTheme {
     Light,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_quick_colors() -> [[u8; 4]; 3] {
+    [
+        [24, 32, 48, 255],  // Obsidian
+        [37, 99, 235, 255], // Cobalt
+        [220, 38, 38, 255], // Crimson
+    ]
+}
+
+fn default_quick_sizes() -> [f32; 3] {
+    [2.5, 4.5, 9.0]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub view_mode: ViewMode,
     pub ui_theme: UiTheme,
     pub auto_snap_shapes: bool,
+    #[serde(default = "default_true")]
+    pub scribble_to_erase: bool,
     pub palm_rejection: bool,
     pub ollama_host: String,
+    #[serde(default)]
+    pub allow_remote_ollama: bool,
     pub preferred_ocr_model: String,
     pub preferred_chat_model: String,
+    #[serde(default = "default_quick_colors")]
+    pub quick_colors: [[u8; 4]; 3],
+    #[serde(default = "default_quick_sizes")]
+    pub quick_sizes: [f32; 3],
 }
 
 impl Default for AppSettings {
@@ -539,10 +789,14 @@ impl Default for AppSettings {
             view_mode: ViewMode::Classic,
             ui_theme: UiTheme::Dark,
             auto_snap_shapes: true,
+            scribble_to_erase: true,
             palm_rejection: true,
             ollama_host: "http://localhost:11434".to_string(),
+            allow_remote_ollama: false,
             preferred_ocr_model: "moondream".to_string(),
             preferred_chat_model: "llama3.2:1b".to_string(),
+            quick_colors: default_quick_colors(),
+            quick_sizes: default_quick_sizes(),
         }
     }
 }
@@ -552,6 +806,10 @@ pub struct WorkspaceData {
     pub version: u32,
     pub notebooks: Vec<Notebook>,
     pub active_notebook_id: String,
+    #[serde(default)]
+    pub open_notebook_tabs: Vec<String>,
+    #[serde(default)]
+    pub custom_elements: Vec<CustomElement>,
     #[serde(default)]
     pub settings: AppSettings,
 }
@@ -566,13 +824,16 @@ impl WorkspaceData {
         );
         let active_id = nb.id.clone();
         Self {
-            version: 2,
+            version: 3,
             notebooks: vec![nb],
-            active_notebook_id: active_id,
+            active_notebook_id: active_id.clone(),
+            open_notebook_tabs: vec![active_id],
+            custom_elements: Vec::new(),
             settings: AppSettings::default(),
         }
     }
 
+    /// Enforce safe bounds on every deserialized workspace (prevents OOM/DoS from crafted JSON).
     pub fn ensure_valid(&mut self) {
         if self.notebooks.is_empty() {
             let nb = Notebook::new(
@@ -587,7 +848,26 @@ impl WorkspaceData {
         if !self.notebooks.iter().any(|n| n.id == self.active_notebook_id) {
             self.active_notebook_id = self.notebooks[0].id.clone();
         }
+        self.open_notebook_tabs
+            .retain(|id| self.notebooks.iter().any(|n| &n.id == id));
+        if self.open_notebook_tabs.is_empty() {
+            self.open_notebook_tabs.push(self.active_notebook_id.clone());
+        }
+
+        for sz in &mut self.settings.quick_sizes {
+            if !sz.is_finite() {
+                *sz = 4.0;
+            }
+            *sz = sz.clamp(1.0, 28.0);
+        }
+
         for nb in &mut self.notebooks {
+            if nb.folder.trim().is_empty() {
+                nb.folder = "General".to_string();
+            }
+            for card in &mut nb.flashcards {
+                card.leitner_box = card.leitner_box.clamp(1, 5);
+            }
             if nb.sections.is_empty() {
                 let page = Page::new("Untitled Note", PaperPattern::Ruled, PaperTheme::White);
                 let sec = Section::new("Notes", page);
@@ -606,14 +886,115 @@ impl WorkspaceData {
                     sec.active_page_index = sec.pages.len() - 1;
                 }
                 for page in &mut sec.pages {
+                    page.width = if page.width.is_finite() {
+                        page.width.clamp(200.0, 2400.0)
+                    } else {
+                        820.0
+                    };
+                    page.height = if page.height.is_finite() {
+                        page.height.clamp(200.0, 2400.0)
+                    } else {
+                        1160.0
+                    };
                     if page.layers.is_empty() {
                         page.layers = CanvasLayer::default_layers();
+                    }
+                    for layer in &mut page.layers {
+                        layer.opacity = if layer.opacity.is_finite() {
+                            layer.opacity.clamp(0.05, 1.0)
+                        } else {
+                            1.0
+                        };
                     }
                     if !page.layers.iter().any(|l| l.id == page.active_layer_id) {
                         page.active_layer_id = page.layers.last().unwrap().id.clone();
                     }
+                    for s in &mut page.strokes {
+                        s.style.size = if s.style.size.is_finite() {
+                            s.style.size.clamp(0.5, 64.0)
+                        } else {
+                            4.0
+                        };
+                        s.style.opacity = if s.style.opacity.is_finite() {
+                            s.style.opacity.clamp(0.05, 1.0)
+                        } else {
+                            1.0
+                        };
+                        s.points.retain(|p| p.x.is_finite() && p.y.is_finite());
+                    }
+                    page.strokes.retain(|s| !s.points.is_empty());
+                    for tb in &mut page.text_blocks {
+                        tb.font_size = if tb.font_size.is_finite() {
+                            tb.font_size.clamp(6.0, 96.0)
+                        } else {
+                            16.0
+                        };
+                        tb.width = tb.width.clamp(60.0, 1600.0);
+                        tb.height = tb.height.clamp(30.0, 1600.0);
+                    }
                 }
             }
         }
+    }
+
+    /// Harden imported workspace backups so untrusted JSON cannot point Ollama to a remote collector.
+    pub fn sanitize_after_import(&mut self) {
+        self.settings.allow_remote_ollama = false;
+        if !is_loopback_host_url(&self.settings.ollama_host) {
+            self.settings.ollama_host = "http://localhost:11434".to_string();
+        }
+        self.ensure_valid();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_valid_clamps_extreme_values_and_strips_nan() {
+        let mut ws = WorkspaceData::default_initial();
+        let page = &mut ws.notebooks[0].sections[0].pages[0];
+        page.width = 999_999.0;
+        page.height = f32::NAN;
+        page.strokes.push(Stroke::new(
+            "layer-2",
+            vec![
+                Point { x: f32::NAN, y: 10.0, pressure: 0.5, time_ms: 0 },
+                Point { x: 40.0, y: 50.0, pressure: 0.8, time_ms: 1 },
+            ],
+            StrokeStyle {
+                pen_type: PenType::Fountain,
+                color: [0, 0, 0, 255],
+                size: 5000.0,
+                opacity: 99.0,
+            },
+        ));
+        ws.settings.allow_remote_ollama = true;
+        ws.settings.ollama_host = "https://attacker.example/collect".into();
+
+        ws.sanitize_after_import();
+        assert!(!ws.settings.allow_remote_ollama);
+        assert_eq!(ws.settings.ollama_host, "http://localhost:11434");
+
+        let p = &ws.notebooks[0].sections[0].pages[0];
+        assert_eq!(p.width, 2400.0);
+        assert_eq!(p.height, 1160.0);
+        assert_eq!(p.strokes[0].points.len(), 1);
+        assert_eq!(p.strokes[0].style.size, 64.0);
+        assert_eq!(p.strokes[0].style.opacity, 1.0);
+    }
+
+    #[test]
+    fn flashcard_leitner_progression() {
+        let mut card = Flashcard::new("What is RAII?", "Resource Acquisition Is Initialization");
+        let t0 = 1_000_000;
+        card.rate_good(t0);
+        assert_eq!(card.leitner_box, 2);
+        assert!(card.due_at_ms > t0);
+        card.rate_easy(t0);
+        assert_eq!(card.leitner_box, 4);
+        card.rate_again(t0);
+        assert_eq!(card.leitner_box, 1);
     }
 }

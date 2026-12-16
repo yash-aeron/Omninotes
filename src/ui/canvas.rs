@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, FontId, Key, Pos2, Rect, Sense,
-    Shape, Stroke as EguiStroke, TextureHandle, Vec2,
+    self, Align2, Color32, ColorImage, CornerRadius, FontId, Key, Pos2, Rect, Sense, Shape,
+    Stroke as EguiStroke, TextureHandle, Vec2,
 };
 use uuid::Uuid;
 
@@ -12,16 +13,17 @@ use crate::engine::ink::{
     StrokeRibbon,
 };
 use crate::engine::lasso::{
-    duplicate_strokes, recolor_strokes, select_strokes_in_lasso, strokes_bounding_box,
-    translate_strokes,
+    adjust_stroke_width, duplicate_strokes, normalize_strokes_for_element, recolor_strokes,
+    scale_strokes, select_strokes_in_lasso, strokes_bounding_box, translate_strokes,
 };
-use crate::engine::shapes::{generate_shape_points, recognize_shape};
+use crate::engine::shapes::{generate_shape_points, is_scribble_erase, recognize_shape};
 use crate::history::{PageContentState, PageHistory};
 use crate::model::{
-    CodeBlock, Page, PenType, Point, ShapeKind, Stroke, StrokeStyle, TextBlock, ViewMode,
+    now_ms, CodeBlock, Page, PenType, Point, ShapeKind, StickerKind, Stroke, StrokeStyle,
+    TapeStrip, TextBlock, ViewMode,
 };
 use crate::ui::templates::paint_paper_template;
-use crate::ui::theme::{to_color32, ACCENT, DANGER};
+use crate::ui::theme::{to_color32, ACCENT, DANGER, SUCCESS, WARN};
 
 pub struct CanvasUiState {
     pub zoom: f32,
@@ -34,12 +36,31 @@ pub struct CanvasUiState {
     pub eraser_changed: bool,
     pub shape_start: Option<Point>,
     pub shape_end: Option<Point>,
+    pub tape_start: Option<Point>,
+    pub tape_end: Option<Point>,
     pub lasso_polygon: Vec<Point>,
     pub selected_stroke_ids: Vec<String>,
     pub dragging_lasso_selection: bool,
     pub lasso_drag_before: Option<PageContentState>,
     pub lasso_drag_delta: Vec2,
     pub show_pdf_text: bool,
+
+    // GoodNotes 6 Laser Pointer
+    pub laser_trail_mode: bool,
+    pub laser_points: Vec<(Point, Instant)>,
+
+    // Concepts Precision Ruler
+    pub ruler_enabled: bool,
+    pub ruler_center: Point,
+    pub ruler_angle_deg: f32,
+
+    // GoodNotes / Notability Precision Zoom Window
+    pub zoom_window_open: bool,
+    pub zoom_box_origin: Point,
+    pub zoom_box_size: Vec2,
+    pub zoom_box_drawing: bool,
+    pub zoom_box_points: Vec<Point>,
+
     pub stroke_cache: HashMap<String, (usize, StrokeRibbon)>,
     pub image_textures: HashMap<String, TextureHandle>,
     pub last_page_id: String,
@@ -49,7 +70,7 @@ pub struct CanvasUiState {
 impl Default for CanvasUiState {
     fn default() -> Self {
         Self {
-            zoom: 0.88,
+            zoom: 0.72,
             pan: Vec2::ZERO,
             space_panning: false,
             active_points: Vec::new(),
@@ -59,12 +80,24 @@ impl Default for CanvasUiState {
             eraser_changed: false,
             shape_start: None,
             shape_end: None,
+            tape_start: None,
+            tape_end: None,
             lasso_polygon: Vec::new(),
             selected_stroke_ids: Vec::new(),
             dragging_lasso_selection: false,
             lasso_drag_before: None,
             lasso_drag_delta: Vec2::ZERO,
             show_pdf_text: false,
+            laser_trail_mode: true,
+            laser_points: Vec::new(),
+            ruler_enabled: false,
+            ruler_center: Point::new(410.0, 420.0, 0.5, 0),
+            ruler_angle_deg: 0.0,
+            zoom_window_open: false,
+            zoom_box_origin: Point::new(90.0, 128.0, 0.5, 0),
+            zoom_box_size: Vec2::new(280.0, 96.0),
+            zoom_box_drawing: false,
+            zoom_box_points: Vec::new(),
             stroke_cache: HashMap::new(),
             image_textures: HashMap::new(),
             last_page_id: String::new(),
@@ -75,7 +108,7 @@ impl Default for CanvasUiState {
 
 impl CanvasUiState {
     pub fn reset_view(&mut self) {
-        self.zoom = 0.88;
+        self.zoom = 0.72;
         self.pan = Vec2::ZERO;
     }
 
@@ -88,6 +121,7 @@ pub enum CanvasEvent {
     None,
     Mutated,
     Toast(String),
+    SaveCustomElement(Vec<Stroke>),
 }
 
 fn get_or_build_ribbon<'a>(
@@ -127,20 +161,52 @@ fn ensure_image_texture(
     Some(tex)
 }
 
-fn compute_velocity_pressure(prev: Option<Point>, x: f32, y: f32, now_ms: u64, force: Option<f32>) -> f32 {
-    if let Some(f) = force {
-        if f > 0.01 {
-            return f.clamp(0.08, 1.0);
-        }
-    }
+fn compute_velocity_pressure(prev: Option<Point>, x: f32, y: f32, time_ms: u64) -> f32 {
     if let Some(p) = prev {
         let dist = ((x - p.x).powi(2) + (y - p.y).powi(2)).sqrt();
-        let dt = (now_ms.saturating_sub(p.time_ms)).max(4) as f32;
-        let speed = dist / dt; // px per ms
-        // Gentle velocity-based thinning for mice without hardware pressure
+        let dt = (time_ms.saturating_sub(p.time_ms)).max(4) as f32;
+        let speed = dist / dt;
         (0.82 - speed * 0.14).clamp(0.28, 0.92)
     } else {
         0.55
+    }
+}
+
+fn snap_point_to_ruler(x: f32, y: f32, state: &CanvasUiState) -> (f32, f32) {
+    if !state.ruler_enabled {
+        return (x, y);
+    }
+    let rad = state.ruler_angle_deg.to_radians();
+    let ux = rad.cos();
+    let uy = rad.sin();
+    let vx = x - state.ruler_center.x;
+    let vy = y - state.ruler_center.y;
+    let along = vx * ux + vy * uy;
+    let perp = (-vx * uy) + (vy * ux);
+    // Ruler half-length is 260px, snap within 26px of either edge
+    if along.abs() <= 270.0 && perp.abs() <= 26.0 {
+        let edge_offset = if perp >= 0.0 { 18.0 } else { -18.0 };
+        let sx = state.ruler_center.x + along * ux - edge_offset * uy;
+        let sy = state.ruler_center.y + along * uy + edge_offset * ux;
+        (sx, sy)
+    } else {
+        (x, y)
+    }
+}
+
+fn sticker_colors(kind: StickerKind) -> (Color32, Color32) {
+    match kind {
+        StickerKind::StickyNoteYellow => (Color32::from_rgb(254, 240, 138), Color32::from_rgb(30, 41, 59)),
+        StickerKind::StickyNoteBlue => (Color32::from_rgb(191, 219, 254), Color32::from_rgb(15, 23, 42)),
+        StickerKind::StickyNotePink => (Color32::from_rgb(251, 207, 232), Color32::from_rgb(30, 27, 46)),
+        StickerKind::StickyNoteMint => (Color32::from_rgb(167, 243, 208), Color32::from_rgb(15, 41, 30)),
+        StickerKind::BadgeImportant => (DANGER, Color32::WHITE),
+        StickerKind::BadgeTodo => (ACCENT, Color32::WHITE),
+        StickerKind::BadgeExam => (WARN, Color32::BLACK),
+        StickerKind::BadgeIdea => (SUCCESS, Color32::WHITE),
+        StickerKind::CheckBox => (Color32::from_rgb(241, 245, 249), Color32::from_rgb(15, 23, 42)),
+        StickerKind::Star => (Color32::from_rgb(250, 204, 21), Color32::from_rgb(120, 53, 15)),
+        StickerKind::CalloutArrow => (Color32::from_rgb(99, 102, 241), Color32::WHITE),
     }
 }
 
@@ -153,6 +219,9 @@ pub fn show_stylus_canvas(
     shape_kind: ShapeKind,
     view_mode: ViewMode,
     auto_snap_shapes: bool,
+    scribble_to_erase: bool,
+    read_only_mode: bool,
+    modal_open: bool,
     time_lapse_progress: Option<f32>,
     history: &mut PageHistory,
     state: &mut CanvasUiState,
@@ -167,11 +236,19 @@ pub fn show_stylus_canvas(
         state.active_points.clear();
     }
 
+    // Expire laser trail points after 1.6s
+    state
+        .laser_points
+        .retain(|(_, born)| born.elapsed() < Duration::from_millis(1600));
+    if !state.laser_points.is_empty() {
+        ctx.request_repaint();
+    }
+
     let canvas_rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(canvas_rect, Sense::click_and_drag());
 
     // Zoom with Ctrl+Scroll or Mouse Wheel when hovering canvas
-    if response.hovered() {
+    if response.hovered() && !modal_open {
         let scroll_delta = ctx.input(|i| i.raw_scroll_delta);
         let zoom_delta = ctx.input(|i| i.zoom_delta());
         if (zoom_delta - 1.0).abs() > 0.001 {
@@ -187,7 +264,6 @@ pub fn show_stylus_canvas(
         }
     }
 
-    // Center page in Classic mode + apply pan
     let scaled_w = page.width * state.zoom;
     let scaled_h = page.height * state.zoom;
     let page_origin = match view_mode {
@@ -204,9 +280,14 @@ pub fn show_stylus_canvas(
 
     let painter = ui.painter_at(canvas_rect);
 
-    // Subtle infinite grid backdrop in Infinite mode
     if view_mode == ViewMode::Infinite {
-        let bg_dot = ui.visuals().widgets.noninteractive.bg_stroke.color.linear_multiply(0.35);
+        let bg_dot = ui
+            .visuals()
+            .widgets
+            .noninteractive
+            .bg_stroke
+            .color
+            .linear_multiply(0.35);
         let step = (48.0 * state.zoom).max(16.0);
         let start_x = canvas_rect.left() + (state.pan.x.rem_euclid(step));
         let start_y = canvas_rect.top() + (state.pan.y.rem_euclid(step));
@@ -221,7 +302,7 @@ pub fn show_stylus_canvas(
         }
     }
 
-    // Drop shadow behind page
+    // Page drop shadow
     let shadow_rect = page_rect.translate(Vec2::new(0.0, 6.0));
     painter.rect_filled(
         shadow_rect.expand(4.0),
@@ -229,7 +310,6 @@ pub fn show_stylus_canvas(
         Color32::from_black_alpha(65),
     );
 
-    // Paper theme + vector stationery template
     paint_paper_template(
         &painter,
         page_rect,
@@ -239,7 +319,6 @@ pub fn show_stylus_canvas(
         false,
     );
 
-    // PDF backing header bar if imported from PDF
     if let Some(ref pdf) = page.pdf_backing {
         let banner_rect = Rect::from_min_size(
             page_rect.min + Vec2::new(12.0 * state.zoom, 10.0 * state.zoom),
@@ -265,7 +344,6 @@ pub fn show_stylus_canvas(
         );
     }
 
-    // Images on page (drawn under ink or per layer visibility)
     let visible_layers: HashMap<String, f32> = page
         .layers
         .iter()
@@ -294,7 +372,7 @@ pub fn show_stylus_canvas(
         }
     }
 
-    // Render strokes (respecting layer order, layer visibility, and optional Time-Lapse slice)
+    // Strokes
     let total_strokes = page.strokes.len();
     let visible_stroke_limit = match time_lapse_progress {
         Some(p) if p < 0.999 => ((total_strokes as f32) * p).ceil() as usize,
@@ -323,7 +401,7 @@ pub fn show_stylus_canvas(
         }
     }
 
-    // Live stroke preview while drawing
+    // Live stroke preview
     if state.is_drawing && !state.active_points.is_empty() && style.pen_type.is_ink_tool() {
         let ribbon = build_stroke_ribbon(&state.active_points, style);
         let color = stroke_color_with_opacity(style, 1.0);
@@ -333,7 +411,7 @@ pub fn show_stylus_canvas(
         }
     }
 
-    // Live direct-shape preview
+    // Live shape preview
     if let (Some(a), Some(b)) = (state.shape_start, state.shape_end) {
         let pts = generate_shape_points(shape_kind, a, b);
         let preview_style = StrokeStyle {
@@ -354,6 +432,194 @@ pub fn show_stylus_canvas(
         }
     }
 
+    // Live tape placement preview
+    if let (Some(a), Some(b)) = (state.tape_start, state.tape_end) {
+        let preview_rect = Rect::from_two_pos(
+            Pos2::new(page_origin.x + a.x * state.zoom, page_origin.y + a.y * state.zoom),
+            Pos2::new(page_origin.x + b.x * state.zoom, page_origin.y + b.y * state.zoom),
+        );
+        painter.rect_filled(
+            preview_rect,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(99, 102, 241, 180),
+        );
+    }
+
+    // Notability-style Active-Recall Tape Strips
+    let mut tape_delete: Option<String> = None;
+    let mut tape_toggled = false;
+    for tape in &mut page.tape_strips {
+        if !visible_layers.contains_key(tape.layer_id.as_str()) {
+            continue;
+        }
+        let r = Rect::from_min_size(
+            Pos2::new(
+                page_origin.x + tape.x * state.zoom,
+                page_origin.y + tape.y * state.zoom,
+            ),
+            Vec2::new(tape.width * state.zoom, tape.height * state.zoom),
+        );
+        if tape.revealed {
+            painter.rect_filled(
+                r,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(tape.color[0], tape.color[1], tape.color[2], 32),
+            );
+            painter.rect_stroke(
+                r,
+                CornerRadius::same(4),
+                EguiStroke::new(1.5_f32, to_color32(tape.color)),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            painter.rect_filled(
+                r,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(tape.color[0], tape.color[1], tape.color[2], 242),
+            );
+            // Subtle diagonal study stripe texture
+            let step = (14.0 * state.zoom).max(6.0);
+            let mut sx = r.left();
+            while sx < r.right() {
+                let x2 = (sx + r.height() * 0.6).min(r.right());
+                painter.line_segment(
+                    [Pos2::new(sx, r.bottom()), Pos2::new(x2, r.top())],
+                    EguiStroke::new(1.5_f32, Color32::from_white_alpha(38)),
+                );
+                sx += step;
+            }
+            let badge_w = (r.width() - 16.0).clamp(40.0, 148.0);
+            let badge_rect = Rect::from_center_size(r.center(), Vec2::new(badge_w, 18.0));
+            painter.rect_filled(
+                badge_rect,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(15, 23, 42, 165),
+            );
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "TAPE (Click to Reveal)",
+                FontId::proportional((10.5 * state.zoom).clamp(8.5, 12.0)),
+                Color32::WHITE,
+            );
+        }
+
+        // Interactive click to flip + small delete chip when Tape tool active
+        if (style.pen_type == PenType::Tape || style.pen_type == PenType::Pan || read_only_mode)
+            && !modal_open
+        {
+            let id = egui::Id::new(("tape_btn", &tape.id));
+            let tap_resp = ui.interact(r, id, Sense::click());
+            if tap_resp.clicked() {
+                tape.revealed = !tape.revealed;
+                tape_toggled = true;
+            }
+            if tap_resp.secondary_clicked() {
+                tape_delete = Some(tape.id.clone());
+            }
+        }
+    }
+    if tape_toggled {
+        page.touch();
+        event = CanvasEvent::Mutated;
+    }
+    if let Some(id) = tape_delete {
+        let before = PageContentState::capture(page);
+        page.tape_strips.retain(|t| t.id != id);
+        page.touch();
+        history.push(&page.id, before);
+        event = CanvasEvent::Mutated;
+    }
+
+    // GoodNotes Stickers & Sticky Notes
+    let mut sticker_delete: Option<String> = None;
+    for st in &mut page.stickers {
+        if !visible_layers.contains_key(st.layer_id.as_str()) {
+            continue;
+        }
+        let pos = Pos2::new(
+            page_origin.x + st.x * state.zoom,
+            page_origin.y + st.y * state.zoom,
+        );
+        let (bg, fg) = sticker_colors(st.kind);
+        egui::Area::new(egui::Id::new(("sticker_area", &st.id)))
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let w = (st.width * state.zoom).max(48.0);
+                egui::Frame::new()
+                    .fill(bg)
+                    .stroke(EguiStroke::new(1.0_f32, Color32::from_black_alpha(40)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(7))
+                    .show(ui, |ui| {
+                        ui.set_width(w);
+                        ui.horizontal(|ui| {
+                            let drag = ui
+                                .add(egui::Label::new(egui::RichText::new("::").color(fg)).sense(Sense::drag()))
+                                .on_hover_text("Drag sticker");
+                            if drag.dragged() {
+                                st.x += drag.drag_delta().x / state.zoom;
+                                st.y += drag.drag_delta().y / state.zoom;
+                                event = CanvasEvent::Mutated;
+                            }
+                            if !st.kind.is_editable() {
+                                ui.label(
+                                    egui::RichText::new(match st.kind {
+                                        StickerKind::Star => "*",
+                                        _ => st.kind.label(),
+                                    })
+                                    .color(fg)
+                                    .strong()
+                                    .size((12.5 * state.zoom).clamp(9.0, 16.0)),
+                                );
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button(egui::RichText::new("x").color(fg)).clicked() {
+                                    sticker_delete = Some(st.id.clone());
+                                }
+                            });
+                        });
+                        if st.kind == StickerKind::CheckBox {
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut st.checked, "").changed() {
+                                    event = CanvasEvent::Mutated;
+                                }
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut st.text)
+                                            .text_color(fg)
+                                            .desired_width((w - 36.0).max(40.0))
+                                            .frame(false),
+                                    )
+                                    .changed()
+                                {
+                                    event = CanvasEvent::Mutated;
+                                }
+                            });
+                        } else if st.kind.is_editable()
+                            && ui
+                                .add(
+                                    egui::TextEdit::multiline(&mut st.text)
+                                        .desired_rows(3)
+                                        .desired_width((w - 10.0).max(50.0))
+                                        .text_color(fg)
+                                        .frame(false),
+                                )
+                                .changed()
+                        {
+                            event = CanvasEvent::Mutated;
+                        }
+                    });
+            });
+    }
+    if let Some(id) = sticker_delete {
+        let before = PageContentState::capture(page);
+        page.stickers.retain(|s| s.id != id);
+        page.touch();
+        history.push(&page.id, before);
+        event = CanvasEvent::Mutated;
+    }
+
     // Live lasso polygon preview
     if state.lasso_polygon.len() >= 2 {
         let screen_pts: Vec<Pos2> = state
@@ -361,13 +627,10 @@ pub fn show_stylus_canvas(
             .iter()
             .map(|p| Pos2::new(page_origin.x + p.x * state.zoom, page_origin.y + p.y * state.zoom))
             .collect();
-        painter.add(Shape::line(
-            screen_pts,
-            EguiStroke::new(1.5_f32, ACCENT),
-        ));
+        painter.add(Shape::line(screen_pts, EguiStroke::new(1.5_f32, ACCENT)));
     }
 
-    // Selected lasso bounding box + floating action controls
+    // Selected lasso bounding box + GoodNotes/Concepts floating actions
     if !state.selected_stroke_ids.is_empty() {
         let (bbox_opt, selected_count) = {
             let selected_refs: Vec<&Stroke> = page
@@ -395,7 +658,10 @@ pub fn show_stylus_canvas(
                 egui::StrokeKind::Outside,
             );
 
-            let bar_pos = Pos2::new(sel_rect.left(), (sel_rect.top() - 36.0).max(canvas_rect.top() + 6.0));
+            let bar_pos = Pos2::new(
+                sel_rect.left().max(canvas_rect.left() + 8.0),
+                (sel_rect.top() - 38.0).max(canvas_rect.top() + 6.0),
+            );
             egui::Area::new(egui::Id::new("lasso_floating_actions"))
                 .fixed_pos(bar_pos)
                 .show(ctx, |ui| {
@@ -407,11 +673,43 @@ pub fn show_stylus_canvas(
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("{selected_count} selected"))
+                                    egui::RichText::new(format!("{selected_count} sel"))
                                         .size(11.5)
                                         .strong(),
                                 );
-                                if ui.small_button("Duplicate").clicked() {
+                                if ui.small_button("Scale-").clicked() {
+                                    let before = PageContentState::capture(page);
+                                    scale_strokes(&mut page.strokes, &state.selected_stroke_ids, 0.85);
+                                    page.touch();
+                                    history.push(&page.id, before);
+                                    state.invalidate_stroke_cache();
+                                    event = CanvasEvent::Mutated;
+                                }
+                                if ui.small_button("Scale+").clicked() {
+                                    let before = PageContentState::capture(page);
+                                    scale_strokes(&mut page.strokes, &state.selected_stroke_ids, 1.18);
+                                    page.touch();
+                                    history.push(&page.id, before);
+                                    state.invalidate_stroke_cache();
+                                    event = CanvasEvent::Mutated;
+                                }
+                                if ui.small_button("Thin").clicked() {
+                                    let before = PageContentState::capture(page);
+                                    adjust_stroke_width(&mut page.strokes, &state.selected_stroke_ids, -1.0);
+                                    page.touch();
+                                    history.push(&page.id, before);
+                                    state.invalidate_stroke_cache();
+                                    event = CanvasEvent::Mutated;
+                                }
+                                if ui.small_button("Thick").clicked() {
+                                    let before = PageContentState::capture(page);
+                                    adjust_stroke_width(&mut page.strokes, &state.selected_stroke_ids, 1.0);
+                                    page.touch();
+                                    history.push(&page.id, before);
+                                    state.invalidate_stroke_cache();
+                                    event = CanvasEvent::Mutated;
+                                }
+                                if ui.small_button("Dup").clicked() {
                                     let before = PageContentState::capture(page);
                                     let dupes = duplicate_strokes(
                                         &page.strokes,
@@ -419,7 +717,8 @@ pub fn show_stylus_canvas(
                                         24.0,
                                         24.0,
                                     );
-                                    let new_ids: Vec<String> = dupes.iter().map(|d| d.id.clone()).collect();
+                                    let new_ids: Vec<String> =
+                                        dupes.iter().map(|d| d.id.clone()).collect();
                                     page.strokes.extend(dupes);
                                     page.touch();
                                     history.push(&page.id, before);
@@ -428,14 +727,27 @@ pub fn show_stylus_canvas(
                                 }
                                 if ui.small_button("Recolor").clicked() {
                                     let before = PageContentState::capture(page);
-                                    recolor_strokes(&mut page.strokes, &state.selected_stroke_ids, style.color);
+                                    recolor_strokes(
+                                        &mut page.strokes,
+                                        &state.selected_stroke_ids,
+                                        style.color,
+                                    );
                                     page.touch();
                                     history.push(&page.id, before);
                                     state.invalidate_stroke_cache();
                                     event = CanvasEvent::Mutated;
                                 }
+                                if ui.small_button("Save El").on_hover_text("Save selection to Elements").clicked() {
+                                    let norm = normalize_strokes_for_element(
+                                        &page.strokes,
+                                        &state.selected_stroke_ids,
+                                    );
+                                    if !norm.is_empty() {
+                                        event = CanvasEvent::SaveCustomElement(norm);
+                                    }
+                                }
                                 if ui
-                                    .small_button(egui::RichText::new("Delete").color(DANGER))
+                                    .small_button(egui::RichText::new("Del").color(DANGER))
                                     .clicked()
                                 {
                                     let before = PageContentState::capture(page);
@@ -471,14 +783,20 @@ pub fn show_stylus_canvas(
                 let block_w = (tb.width * state.zoom).max(120.0);
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 18))
-                    .stroke(EguiStroke::new(1.0_f32, Color32::from_rgba_unmultiplied(99, 102, 241, 70)))
+                    .stroke(EguiStroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(99, 102, 241, 70),
+                    ))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
                         ui.set_width(block_w);
                         ui.horizontal(|ui| {
                             let drag_resp = ui
-                                .add(egui::Label::new(egui::RichText::new("::").weak()).sense(Sense::drag()))
+                                .add(
+                                    egui::Label::new(egui::RichText::new("::").weak())
+                                        .sense(Sense::drag()),
+                                )
                                 .on_hover_text("Drag text block");
                             if drag_resp.dragged() {
                                 tb.x += drag_resp.drag_delta().x / state.zoom;
@@ -486,7 +804,7 @@ pub fn show_stylus_canvas(
                                 event = CanvasEvent::Mutated;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").clicked() {
+                                if ui.small_button("x").clicked() {
                                     tb_delete = Some(tb.id.clone());
                                 }
                             });
@@ -535,7 +853,12 @@ pub fn show_stylus_canvas(
                         ui.set_width(block_w);
                         ui.horizontal(|ui| {
                             let drag_resp = ui
-                                .add(egui::Label::new(egui::RichText::new("::").color(Color32::GRAY)).sense(Sense::drag()))
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new("::").color(Color32::GRAY),
+                                    )
+                                    .sense(Sense::drag()),
+                                )
                                 .on_hover_text("Drag code block");
                             if drag_resp.dragged() {
                                 cb.x += drag_resp.drag_delta().x / state.zoom;
@@ -548,7 +871,7 @@ pub fn show_stylus_canvas(
                                     .text_color(Color32::from_rgb(129, 140, 248)),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").clicked() {
+                                if ui.small_button("x").clicked() {
                                     cb_delete = Some(cb.id.clone());
                                 }
                             });
@@ -574,6 +897,263 @@ pub fn show_stylus_canvas(
         event = CanvasEvent::Mutated;
     }
 
+    // Concepts-style Precision Straightedge Ruler
+    if state.ruler_enabled {
+        let rad = state.ruler_angle_deg.to_radians();
+        let ux = rad.cos();
+        let uy = rad.sin();
+        let nx = -uy;
+        let ny = ux;
+        let half_len = 260.0 * state.zoom;
+        let half_thick = 18.0 * state.zoom;
+        let center_scr = Pos2::new(
+            page_origin.x + state.ruler_center.x * state.zoom,
+            page_origin.y + state.ruler_center.y * state.zoom,
+        );
+        let p0 = Pos2::new(center_scr.x - ux * half_len + nx * half_thick, center_scr.y - uy * half_len + ny * half_thick);
+        let p1 = Pos2::new(center_scr.x + ux * half_len + nx * half_thick, center_scr.y + uy * half_len + ny * half_thick);
+        let p2 = Pos2::new(center_scr.x + ux * half_len - nx * half_thick, center_scr.y + uy * half_len - ny * half_thick);
+        let p3 = Pos2::new(center_scr.x - ux * half_len - nx * half_thick, center_scr.y - uy * half_len - ny * half_thick);
+        painter.add(Shape::convex_polygon(
+            vec![p0, p1, p2, p3],
+            Color32::from_rgba_unmultiplied(79, 70, 229, 72),
+            EguiStroke::new(1.5_f32, ACCENT),
+        ));
+        // Ruler tick marks along top edge
+        let tick_count = 24;
+        for i in 1..tick_count {
+            let offset = -half_len + (i as f32 / tick_count as f32) * (2.0 * half_len);
+            let tick_len = if i % 4 == 0 { 9.0 * state.zoom } else { 5.0 * state.zoom };
+            let tx = center_scr.x + ux * offset + nx * half_thick;
+            let ty = center_scr.y + uy * offset + ny * half_thick;
+            painter.line_segment(
+                [Pos2::new(tx, ty), Pos2::new(tx - nx * tick_len, ty - ny * tick_len)],
+                EguiStroke::new(1.0_f32, Color32::from_rgb(49, 46, 129)),
+            );
+        }
+        let deg_pill = Rect::from_center_size(center_scr, Vec2::new(62.0, 20.0));
+        painter.rect_filled(deg_pill, CornerRadius::same(6), Color32::from_rgb(49, 46, 129));
+        painter.text(
+            center_scr,
+            Align2::CENTER_CENTER,
+            format!("{:.0} deg", state.ruler_angle_deg),
+            FontId::proportional(11.5),
+            Color32::WHITE,
+        );
+
+        let ruler_ctrl_pos = Pos2::new(
+            (center_scr.x - 135.0).clamp(canvas_rect.left() + 8.0, canvas_rect.right() - 280.0),
+            (center_scr.y + 30.0).clamp(canvas_rect.top() + 8.0, canvas_rect.bottom() - 40.0),
+        );
+        egui::Area::new(egui::Id::new("concepts_ruler_controls"))
+            .fixed_pos(ruler_ctrl_pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(ui.visuals().window_fill)
+                    .stroke(EguiStroke::new(1.0_f32, ACCENT))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let drag = ui
+                                .add(egui::Label::new("Move").sense(Sense::drag()))
+                                .on_hover_text("Drag to reposition ruler");
+                            if drag.dragged() {
+                                state.ruler_center.x += drag.drag_delta().x / state.zoom;
+                                state.ruler_center.y += drag.drag_delta().y / state.zoom;
+                            }
+                            if ui.small_button("-15").clicked() {
+                                state.ruler_angle_deg = (state.ruler_angle_deg - 15.0).rem_euclid(360.0);
+                            }
+                            if ui.small_button("0").clicked() {
+                                state.ruler_angle_deg = 0.0;
+                            }
+                            if ui.small_button("45").clicked() {
+                                state.ruler_angle_deg = 45.0;
+                            }
+                            if ui.small_button("90").clicked() {
+                                state.ruler_angle_deg = 90.0;
+                            }
+                            if ui.small_button("+15").clicked() {
+                                state.ruler_angle_deg = (state.ruler_angle_deg + 15.0).rem_euclid(360.0);
+                            }
+                        });
+                    });
+            });
+    }
+
+    // Precision Zoom Window Target Rect + Bottom Magnified Writing Box
+    if state.zoom_window_open {
+        let target_scr = Rect::from_min_size(
+            Pos2::new(
+                page_origin.x + state.zoom_box_origin.x * state.zoom,
+                page_origin.y + state.zoom_box_origin.y * state.zoom,
+            ),
+            Vec2::new(
+                state.zoom_box_size.x * state.zoom,
+                state.zoom_box_size.y * state.zoom,
+            ),
+        );
+        painter.rect_stroke(
+            target_scr,
+            CornerRadius::same(4),
+            EguiStroke::new(2.0_f32, WARN),
+            egui::StrokeKind::Outside,
+        );
+
+        let panel_h = 200.0_f32;
+        let panel_w = (canvas_rect.width() - 40.0).clamp(320.0, 740.0);
+        let box_pos = Pos2::new(
+            canvas_rect.center().x - panel_w * 0.5,
+            (canvas_rect.bottom() - panel_h - 14.0).max(canvas_rect.top() + 20.0),
+        );
+
+        egui::Area::new(egui::Id::new("precision_zoom_window"))
+            .fixed_pos(box_pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(ui.visuals().window_fill)
+                    .stroke(EguiStroke::new(1.5_f32, WARN))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(panel_w - 20.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Precision Zoom Writing Box (2.4x)")
+                                    .strong()
+                                    .size(12.0),
+                            );
+                            if ui.small_button("< Left").clicked() {
+                                state.zoom_box_origin.x = (state.zoom_box_origin.x - 160.0).max(20.0);
+                            }
+                            if ui.small_button("Advance ->").clicked() {
+                                state.zoom_box_origin.x =
+                                    (state.zoom_box_origin.x + 180.0).min(page.width - state.zoom_box_size.x);
+                            }
+                            if ui.small_button("Next Line").clicked() {
+                                state.zoom_box_origin.x = 86.0;
+                                state.zoom_box_origin.y =
+                                    (state.zoom_box_origin.y + 64.0).min(page.height - state.zoom_box_size.y);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Close").clicked() {
+                                    state.zoom_window_open = false;
+                                }
+                            });
+                        });
+
+                        let mag_w = panel_w - 24.0;
+                        let mag_h = 148.0_f32;
+                        let scale_x = mag_w / state.zoom_box_size.x;
+                        let scale_y = mag_h / state.zoom_box_size.y;
+                        let mag_scale = scale_x.min(scale_y);
+
+                        let (mag_rect, mag_resp) =
+                            ui.allocate_exact_size(Vec2::new(mag_w, mag_h), Sense::click_and_drag());
+                        let mag_painter = ui.painter_at(mag_rect);
+                        let pal = page.theme.palette();
+                        mag_painter.rect_filled(mag_rect, CornerRadius::same(6), to_color32(pal.bg));
+                        // Baseline guide inside zoom box
+                        let guide_y = mag_rect.top() + mag_rect.height() * 0.72;
+                        mag_painter.line_segment(
+                            [Pos2::new(mag_rect.left(), guide_y), Pos2::new(mag_rect.right(), guide_y)],
+                            EguiStroke::new(1.0_f32, to_color32(pal.line)),
+                        );
+
+                        // Render strokes overlapping the target box
+                        let mag_origin = Pos2::new(
+                            mag_rect.left() - state.zoom_box_origin.x * mag_scale,
+                            mag_rect.top() - state.zoom_box_origin.y * mag_scale,
+                        );
+                        for stroke in &page.strokes {
+                            let ribbon = build_stroke_ribbon(&stroke.points, &stroke.style);
+                            let col = stroke_color_with_opacity(&stroke.style, 1.0);
+                            let mesh = ribbon_to_egui_mesh(&ribbon, col, mag_origin, mag_scale);
+                            if !mesh.indices.is_empty() {
+                                mag_painter.add(Shape::mesh(mesh));
+                            }
+                        }
+
+                        if !state.zoom_box_points.is_empty() {
+                            let ribbon = build_stroke_ribbon(&state.zoom_box_points, style);
+                            let col = stroke_color_with_opacity(style, 1.0);
+                            let mesh = ribbon_to_egui_mesh(&ribbon, col, mag_origin, mag_scale);
+                            if !mesh.indices.is_empty() {
+                                mag_painter.add(Shape::mesh(mesh));
+                            }
+                        }
+
+                        // Handle writing directly inside the Zoom Box
+                        if !read_only_mode {
+                            if let Some(pos) = mag_resp.interact_pointer_pos() {
+                                let lx = state.zoom_box_origin.x + (pos.x - mag_rect.left()) / mag_scale;
+                                let ly = state.zoom_box_origin.y + (pos.y - mag_rect.top()) / mag_scale;
+                                let t_ms = now_ms().max(0) as u64;
+                                if mag_resp.drag_started() {
+                                    state.zoom_box_drawing = true;
+                                    state.zoom_box_points.clear();
+                                    state.zoom_box_points.push(Point::new(lx, ly, 0.6, t_ms));
+                                } else if state.zoom_box_drawing && mag_resp.dragged() {
+                                    let prev = state.zoom_box_points.last().copied();
+                                    let p = compute_velocity_pressure(prev, lx, ly, t_ms);
+                                    state.zoom_box_points.push(Point::new(lx, ly, p, t_ms));
+                                }
+                            }
+                            if state.zoom_box_drawing && ctx.input(|i| i.pointer.primary_released()) {
+                                state.zoom_box_drawing = false;
+                                if !state.zoom_box_points.is_empty() {
+                                    let before = PageContentState::capture(page);
+                                    let pts = std::mem::take(&mut state.zoom_box_points);
+                                    let mut draw_style = style.clone();
+                                    if !draw_style.pen_type.is_ink_tool() {
+                                        draw_style.pen_type = PenType::Fountain;
+                                    }
+                                    page.strokes.push(Stroke::new(
+                                        page.active_layer_id.clone(),
+                                        pts,
+                                        draw_style,
+                                    ));
+                                    page.touch();
+                                    history.push(&page.id, before);
+                                    event = CanvasEvent::Mutated;
+                                }
+                            }
+                        }
+                    });
+            });
+    }
+
+    // Laser pointer overlay rendering
+    if !state.laser_points.is_empty() {
+        if state.laser_trail_mode && state.laser_points.len() >= 2 {
+            for win in state.laser_points.windows(2) {
+                let age = win[1].1.elapsed().as_secs_f32();
+                let alpha = ((1.0 - age / 1.6).clamp(0.0, 1.0) * 235.0) as u8;
+                let a = Pos2::new(
+                    page_origin.x + win[0].0.x * state.zoom,
+                    page_origin.y + win[0].0.y * state.zoom,
+                );
+                let b = Pos2::new(
+                    page_origin.x + win[1].0.x * state.zoom,
+                    page_origin.y + win[1].0.y * state.zoom,
+                );
+                painter.line_segment(
+                    [a, b],
+                    EguiStroke::new(5.5_f32, Color32::from_rgba_unmultiplied(239, 68, 68, alpha)),
+                );
+            }
+        }
+        if let Some((last_pt, _)) = state.laser_points.last() {
+            let p = Pos2::new(
+                page_origin.x + last_pt.x * state.zoom,
+                page_origin.y + last_pt.y * state.zoom,
+            );
+            painter.circle_filled(p, 12.0, Color32::from_rgba_unmultiplied(239, 68, 68, 70));
+            painter.circle_filled(p, 5.5, Color32::from_rgb(248, 113, 113));
+        }
+    }
+
     // Optional PDF extracted text collapsible overlay
     if let Some(ref pdf) = page.pdf_backing {
         if !pdf.extracted_text.is_empty() && state.show_pdf_text {
@@ -589,7 +1169,7 @@ pub fn show_stylus_canvas(
         }
     }
 
-    // Pointer / Stylus Input Handling
+    // Pointer / Stylus Input Handling (guarded against modals and floating overlays)
     let space_down = ctx.input(|i| i.key_down(Key::Space)) && !ctx.wants_keyboard_input();
     state.space_panning = space_down;
     let is_pan_active = style.pen_type == PenType::Pan
@@ -600,11 +1180,8 @@ pub fn show_stylus_canvas(
     let primary_down = ctx.input(|i| i.pointer.primary_down());
     let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
     let primary_released = ctx.input(|i| i.pointer.primary_released());
-    let pointer_force = ctx.input(|i| i.pointer.latest_pos().map(|_| 0.0_f32));
-    let _ = pointer_force;
 
-    // Visual eraser ring when hovering with Eraser
-    if style.pen_type == PenType::Eraser {
+    if style.pen_type == PenType::Eraser && !read_only_mode && !modal_open {
         if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
             if canvas_rect.contains(pos) {
                 painter.circle_stroke(
@@ -616,12 +1193,16 @@ pub fn show_stylus_canvas(
         }
     }
 
-    if is_pan_active {
+    // Prevent clicks on Zoom Window / Ruler / Floating Windows from bleeding onto main canvas
+    let over_zoom_box = state.zoom_window_open
+        && pointer_pos.is_some_and(|p| p.y >= canvas_rect.bottom() - 220.0);
+
+    if is_pan_active && !modal_open {
         if response.dragged() {
             state.pan += response.drag_delta();
         }
-    } else if time_lapse_progress.is_none() {
-        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    } else if time_lapse_progress.is_none() && !modal_open && !over_zoom_box {
+        let t_ms = now_ms().max(0) as u64;
         let to_local = |pos: Pos2| -> (f32, f32) {
             (
                 (pos.x - page_origin.x) / state.zoom,
@@ -630,155 +1211,216 @@ pub fn show_stylus_canvas(
         };
 
         if let Some(pos) = pointer_pos {
-            let in_canvas = canvas_rect.contains(pos);
-            let (lx, ly) = to_local(pos);
-            let in_page = lx >= 0.0 && lx <= page.width && ly >= 0.0 && ly <= page.height;
+            let in_canvas = canvas_rect.contains(pos) && response.hovered();
+            let (raw_lx, raw_ly) = to_local(pos);
+            let in_page =
+                raw_lx >= 0.0 && raw_lx <= page.width && raw_ly >= 0.0 && raw_ly <= page.height;
 
-            if in_canvas {
-                state.last_pointer_info = format!("({:.0}, {:.0}) • {:.0}%", lx, ly, state.zoom * 100.0);
+            if canvas_rect.contains(pos) {
+                state.last_pointer_info =
+                    format!("({:.0}, {:.0}) • {:.0}%", raw_lx, raw_ly, state.zoom * 100.0);
             }
 
-            if primary_pressed && in_canvas && in_page {
-                if page.active_layer_locked() && style.pen_type != PenType::Lasso {
-                    event = CanvasEvent::Toast("Active layer is locked".to_string());
-                } else {
-                    match style.pen_type {
-                        pen if pen.is_ink_tool() => {
-                            state.is_drawing = true;
-                            state.active_points.clear();
-                            let p = compute_velocity_pressure(None, lx, ly, now_ms, None);
-                            state.active_points.push(Point::new(lx, ly, p, now_ms));
-                        }
-                        PenType::Eraser => {
-                            state.is_erasing = true;
-                            state.eraser_before = Some(PageContentState::capture(page));
-                            state.eraser_changed = false;
-                        }
-                        PenType::Shape => {
-                            let pt = Point::new(lx, ly, 0.6, now_ms);
-                            state.shape_start = Some(pt);
-                            state.shape_end = Some(pt);
-                        }
-                        PenType::Lasso => {
-                            // If clicking inside existing selection bbox, drag selected strokes
-                            let selected_refs: Vec<&Stroke> = page
-                                .strokes
-                                .iter()
-                                .filter(|s| state.selected_stroke_ids.contains(&s.id))
-                                .collect();
-                            if let Some(bbox) = strokes_bounding_box(&selected_refs) {
-                                if lx >= bbox.min_x - 10.0
-                                    && lx <= bbox.max_x + 10.0
-                                    && ly >= bbox.min_y - 10.0
-                                    && ly <= bbox.max_y + 10.0
-                                {
-                                    state.dragging_lasso_selection = true;
-                                    state.lasso_drag_before = Some(PageContentState::capture(page));
-                                    state.lasso_drag_delta = Vec2::ZERO;
-                                } else {
-                                    state.selected_stroke_ids.clear();
-                                    state.lasso_polygon = vec![Point::new(lx, ly, 0.5, now_ms)];
-                                }
-                            } else {
-                                state.lasso_polygon = vec![Point::new(lx, ly, 0.5, now_ms)];
-                            }
-                        }
-                        PenType::Text => {
-                            let before = PageContentState::capture(page);
-                            let pal = page.theme.palette();
-                            page.text_blocks.push(TextBlock {
-                                id: Uuid::new_v4().to_string(),
-                                layer_id: page.active_layer_id.clone(),
-                                x: lx,
-                                y: ly,
-                                width: 240.0,
-                                height: 80.0,
-                                text: "Double-click or type note...".to_string(),
-                                font_size: 16.0,
-                                color: pal.default_ink,
-                            });
-                            page.touch();
-                            history.push(&page.id, before);
-                            event = CanvasEvent::Mutated;
-                        }
-                        PenType::Code => {
-                            let before = PageContentState::capture(page);
-                            page.code_blocks.push(CodeBlock {
-                                id: Uuid::new_v4().to_string(),
-                                layer_id: page.active_layer_id.clone(),
-                                x: lx,
-                                y: ly,
-                                width: 320.0,
-                                height: 140.0,
-                                language: "rust".to_string(),
-                                code: "fn main() {\n    println!(\"Omninotes\");\n}".to_string(),
-                            });
-                            page.touch();
-                            history.push(&page.id, before);
-                            event = CanvasEvent::Mutated;
-                        }
-                        PenType::Pan => {}
-                        _ => {}
-                    }
+            // Laser pointer works even in Read-Only mode (presentation)
+            if style.pen_type == PenType::Laser && primary_down && canvas_rect.contains(pos) && in_page {
+                if !state.laser_trail_mode {
+                    state.laser_points.clear();
                 }
-            } else if primary_down {
-                if state.is_drawing {
-                    let prev = state.active_points.last().copied();
-                    let should_push = prev
-                        .map(|p| ((lx - p.x).powi(2) + (ly - p.y).powi(2)).sqrt() >= 1.4)
-                        .unwrap_or(true);
-                    if should_push {
-                        let p = compute_velocity_pressure(prev, lx, ly, now_ms, None);
-                        state.active_points.push(Point::new(lx, ly, p, now_ms));
-                    }
-                } else if state.is_erasing {
-                    let radius = (style.size * 0.8).max(8.0);
-                    let active_layer = page.active_layer_id.clone();
-                    let before_len = page.strokes.len();
-                    page.strokes.retain(|s| {
-                        if s.layer_id != active_layer {
-                            return true;
+                state
+                    .laser_points
+                    .push((Point::new(raw_lx, raw_ly, 0.5, t_ms), Instant::now()));
+            } else if !read_only_mode {
+                let (lx, ly) = if style.pen_type.is_ink_tool() {
+                    snap_point_to_ruler(raw_lx, raw_ly, state)
+                } else {
+                    (raw_lx, raw_ly)
+                };
+
+                if primary_pressed && in_canvas && in_page {
+                    if page.active_layer_locked() && style.pen_type != PenType::Lasso {
+                        event = CanvasEvent::Toast("Active layer is locked".to_string());
+                    } else {
+                        match style.pen_type {
+                            pen if pen.is_ink_tool() => {
+                                state.is_drawing = true;
+                                state.active_points.clear();
+                                let p = compute_velocity_pressure(None, lx, ly, t_ms);
+                                state.active_points.push(Point::new(lx, ly, p, t_ms));
+                            }
+                            PenType::Eraser => {
+                                state.is_erasing = true;
+                                state.eraser_before = Some(PageContentState::capture(page));
+                                state.eraser_changed = false;
+                            }
+                            PenType::Shape => {
+                                let pt = Point::new(raw_lx, raw_ly, 0.6, t_ms);
+                                state.shape_start = Some(pt);
+                                state.shape_end = Some(pt);
+                            }
+                            PenType::Tape => {
+                                let pt = Point::new(raw_lx, raw_ly, 0.6, t_ms);
+                                state.tape_start = Some(pt);
+                                state.tape_end = Some(pt);
+                            }
+                            PenType::Lasso => {
+                                let selected_refs: Vec<&Stroke> = page
+                                    .strokes
+                                    .iter()
+                                    .filter(|s| state.selected_stroke_ids.contains(&s.id))
+                                    .collect();
+                                if let Some(bbox) = strokes_bounding_box(&selected_refs) {
+                                    if raw_lx >= bbox.min_x - 10.0
+                                        && raw_lx <= bbox.max_x + 10.0
+                                        && raw_ly >= bbox.min_y - 10.0
+                                        && raw_ly <= bbox.max_y + 10.0
+                                    {
+                                        state.dragging_lasso_selection = true;
+                                        state.lasso_drag_before =
+                                            Some(PageContentState::capture(page));
+                                        state.lasso_drag_delta = Vec2::ZERO;
+                                    } else {
+                                        state.selected_stroke_ids.clear();
+                                        state.lasso_polygon =
+                                            vec![Point::new(raw_lx, raw_ly, 0.5, t_ms)];
+                                    }
+                                } else {
+                                    state.lasso_polygon =
+                                        vec![Point::new(raw_lx, raw_ly, 0.5, t_ms)];
+                                }
+                            }
+                            PenType::Text => {
+                                let before = PageContentState::capture(page);
+                                let pal = page.theme.palette();
+                                page.text_blocks.push(TextBlock {
+                                    id: Uuid::new_v4().to_string(),
+                                    layer_id: page.active_layer_id.clone(),
+                                    x: raw_lx,
+                                    y: raw_ly,
+                                    width: 240.0,
+                                    height: 80.0,
+                                    text: "Type note...".to_string(),
+                                    font_size: 16.0,
+                                    color: pal.default_ink,
+                                });
+                                page.touch();
+                                history.push(&page.id, before);
+                                event = CanvasEvent::Mutated;
+                            }
+                            PenType::Code => {
+                                let before = PageContentState::capture(page);
+                                page.code_blocks.push(CodeBlock {
+                                    id: Uuid::new_v4().to_string(),
+                                    layer_id: page.active_layer_id.clone(),
+                                    x: raw_lx,
+                                    y: raw_ly,
+                                    width: 320.0,
+                                    height: 140.0,
+                                    language: "rust".to_string(),
+                                    code: "fn main() {\n    println!(\"Omninotes\");\n}".to_string(),
+                                });
+                                page.touch();
+                                history.push(&page.id, before);
+                                event = CanvasEvent::Mutated;
+                            }
+                            _ => {}
                         }
-                        !is_point_near_stroke(lx, ly, s, radius)
-                    });
-                    if page.strokes.len() != before_len {
-                        state.eraser_changed = true;
-                        page.touch();
                     }
-                } else if state.shape_start.is_some() {
-                    state.shape_end = Some(Point::new(lx, ly, 0.6, now_ms));
-                } else if state.dragging_lasso_selection && response.dragged() {
-                    let delta = response.drag_delta() / state.zoom;
-                    translate_strokes(&mut page.strokes, &state.selected_stroke_ids, delta.x, delta.y);
-                    state.invalidate_stroke_cache();
-                    state.lasso_drag_delta += delta;
-                } else if !state.lasso_polygon.is_empty() {
-                    state.lasso_polygon.push(Point::new(lx, ly, 0.5, now_ms));
+                } else if primary_down {
+                    if state.is_drawing {
+                        let prev = state.active_points.last().copied();
+                        let should_push = prev
+                            .map(|p| ((lx - p.x).powi(2) + (ly - p.y).powi(2)).sqrt() >= 1.4)
+                            .unwrap_or(true);
+                        if should_push {
+                            let p = compute_velocity_pressure(prev, lx, ly, t_ms);
+                            state.active_points.push(Point::new(lx, ly, p, t_ms));
+                        }
+                    } else if state.is_erasing {
+                        let radius = (style.size * 0.8).max(8.0);
+                        let active_layer = page.active_layer_id.clone();
+                        let before_len = page.strokes.len();
+                        page.strokes.retain(|s| {
+                            if s.layer_id != active_layer {
+                                return true;
+                            }
+                            !is_point_near_stroke(raw_lx, raw_ly, s, radius)
+                        });
+                        if page.strokes.len() != before_len {
+                            state.eraser_changed = true;
+                            page.touch();
+                        }
+                    } else if state.shape_start.is_some() {
+                        state.shape_end = Some(Point::new(raw_lx, raw_ly, 0.6, t_ms));
+                    } else if state.tape_start.is_some() {
+                        state.tape_end = Some(Point::new(raw_lx, raw_ly, 0.6, t_ms));
+                    } else if state.dragging_lasso_selection && response.dragged() {
+                        let delta = response.drag_delta() / state.zoom;
+                        translate_strokes(
+                            &mut page.strokes,
+                            &state.selected_stroke_ids,
+                            delta.x,
+                            delta.y,
+                        );
+                        state.invalidate_stroke_cache();
+                        state.lasso_drag_delta += delta;
+                    } else if !state.lasso_polygon.is_empty() {
+                        state.lasso_polygon.push(Point::new(raw_lx, raw_ly, 0.5, t_ms));
+                    }
                 }
             }
         }
 
-        if primary_released {
+        if primary_released && !read_only_mode {
             if state.is_drawing {
                 state.is_drawing = false;
                 if !state.active_points.is_empty() {
                     let before = PageContentState::capture(page);
                     let mut pts = std::mem::take(&mut state.active_points);
-                    let mut snapped_msg: Option<String> = None;
-                    if auto_snap_shapes && style.pen_type != PenType::Highlighter {
-                        if let Some((kind, snapped)) = recognize_shape(&pts) {
-                            pts = snapped;
-                            snapped_msg = Some(format!("Snapped to {}", kind.label()));
-                        }
+
+                    // GoodNotes 6 Scribble-to-Erase gesture check
+                    let mut erased_count = 0usize;
+                    if scribble_to_erase
+                        && style.pen_type != PenType::Highlighter
+                        && is_scribble_erase(&pts)
+                    {
+                        let active_layer = page.active_layer_id.clone();
+                        let before_len = page.strokes.len();
+                        page.strokes.retain(|s| {
+                            if s.layer_id != active_layer {
+                                return true;
+                            }
+                            !pts.iter()
+                                .step_by(2)
+                                .any(|pt| is_point_near_stroke(pt.x, pt.y, s, 14.0))
+                        });
+                        erased_count = before_len.saturating_sub(page.strokes.len());
                     }
-                    page.strokes
-                        .push(Stroke::new(page.active_layer_id.clone(), pts, style.clone()));
-                    page.touch();
-                    history.push(&page.id, before);
-                    event = match snapped_msg {
-                        Some(msg) => CanvasEvent::Toast(msg),
-                        None => CanvasEvent::Mutated,
-                    };
+
+                    if erased_count > 0 {
+                        page.touch();
+                        history.push(&page.id, before);
+                        event = CanvasEvent::Toast(format!(
+                            "Scribble erased {erased_count} stroke(s)"
+                        ));
+                    } else {
+                        let mut snapped_msg: Option<String> = None;
+                        let mut stroke_style = style.clone();
+                        if auto_snap_shapes && style.pen_type != PenType::Highlighter {
+                            if let Some((kind, snapped)) = recognize_shape(&pts) {
+                                pts = snapped;
+                                stroke_style.pen_type = PenType::Ballpoint;
+                                snapped_msg = Some(format!("Snapped to {}", kind.label()));
+                            }
+                        }
+                        page.strokes
+                            .push(Stroke::new(page.active_layer_id.clone(), pts, stroke_style));
+                        page.touch();
+                        history.push(&page.id, before);
+                        event = match snapped_msg {
+                            Some(msg) => CanvasEvent::Toast(msg),
+                            None => CanvasEvent::Mutated,
+                        };
+                    }
                 }
             }
             if state.is_erasing {
@@ -801,6 +1443,29 @@ pub fn show_stylus_canvas(
                     page.touch();
                     history.push(&page.id, before);
                     event = CanvasEvent::Mutated;
+                }
+            }
+            if let (Some(a), Some(b)) = (state.tape_start.take(), state.tape_end.take()) {
+                let x = a.x.min(b.x);
+                let y = a.y.min(b.y);
+                let w = (b.x - a.x).abs().max(90.0);
+                let h = (b.y - a.y).abs().max(26.0);
+                if (b.x - a.x).abs() > 10.0 || (b.y - a.y).abs() > 6.0 {
+                    let before = PageContentState::capture(page);
+                    page.tape_strips.push(TapeStrip {
+                        id: Uuid::new_v4().to_string(),
+                        layer_id: page.active_layer_id.clone(),
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        color: [99, 102, 241, 255],
+                        revealed: false,
+                        label: String::new(),
+                    });
+                    page.touch();
+                    history.push(&page.id, before);
+                    event = CanvasEvent::Toast("Placed active-recall Tape strip".to_string());
                 }
             }
             if state.dragging_lasso_selection {

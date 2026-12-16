@@ -3,7 +3,6 @@ use eframe::egui::{self, Color32, CornerRadius, Stroke, Visuals};
 use crate::model::UiTheme;
 
 pub const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
-pub const ACCENT_SOFT: Color32 = Color32::from_rgba_premultiplied(99, 102, 241, 42);
 pub const SUCCESS: Color32 = Color32::from_rgb(34, 197, 94);
 pub const WARN: Color32 = Color32::from_rgb(245, 158, 11);
 pub const DANGER: Color32 = Color32::from_rgb(239, 68, 68);
@@ -38,8 +37,8 @@ pub fn to_color32(rgba: [u8; 4]) -> Color32 {
 
 pub fn apply_studio_theme(ctx: &egui::Context, theme: UiTheme) {
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(7.0, 6.0);
-    style.spacing.button_padding = egui::vec2(9.0, 5.0);
+    style.spacing.item_spacing = egui::vec2(5.0, 5.0);
+    style.spacing.button_padding = egui::vec2(7.0, 4.0);
     style.spacing.window_margin = egui::Margin::same(12);
 
     let mut visuals = match theme {
@@ -59,8 +58,8 @@ pub fn apply_studio_theme(ctx: &egui::Context, theme: UiTheme) {
             v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
             v.widgets.active.bg_fill = ACCENT;
             v.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
-            v.selection.bg_fill = ACCENT_SOFT;
-            v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+            v.selection.bg_fill = Color32::from_rgb(79, 70, 229);
+            v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
             v
         }
         UiTheme::Light => {
@@ -73,8 +72,8 @@ pub fn apply_studio_theme(ctx: &egui::Context, theme: UiTheme) {
             v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(209, 216, 230));
             v.widgets.hovered.bg_fill = Color32::from_rgb(224, 230, 245);
             v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-            v.selection.bg_fill = Color32::from_rgba_premultiplied(99, 102, 241, 52);
-            v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+            v.selection.bg_fill = Color32::from_rgb(79, 70, 229);
+            v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
             v
         }
     };

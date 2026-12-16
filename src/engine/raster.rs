@@ -4,6 +4,7 @@ use image::ImageEncoder;
 use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke as SkiaStroke, Transform};
 
 use crate::engine::ink::build_stroke_ribbon;
+use crate::engine::security::MAX_RASTER_DIM;
 use crate::model::{Page, PaperPattern, PenType};
 
 fn to_skia_color(rgba: [u8; 4], alpha_mul: f32) -> Color {
@@ -151,8 +152,8 @@ fn draw_template_skia(pixmap: &mut Pixmap, page: &Page, scale: f32) {
 /// Rasterize a page (background, template, visible strokes) into PNG bytes for export or Vision OCR.
 pub fn render_page_to_png(page: &Page, scale: f32) -> Result<Vec<u8>, String> {
     let scale = scale.clamp(0.25, 3.0);
-    let px_w = (page.width * scale).round().max(16.0) as u32;
-    let px_h = (page.height * scale).round().max(16.0) as u32;
+    let px_w = ((page.width.clamp(200.0, 2400.0) * scale).round() as u32).clamp(16, MAX_RASTER_DIM);
+    let px_h = ((page.height.clamp(200.0, 2400.0) * scale).round() as u32).clamp(16, MAX_RASTER_DIM);
 
     let mut pixmap =
         Pixmap::new(px_w, px_h).ok_or_else(|| "Failed to allocate raster pixmap".to_string())?;

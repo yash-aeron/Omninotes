@@ -92,6 +92,61 @@ pub fn generate_shape_points(kind: ShapeKind, start: Point, end: Point) -> Vec<P
     }
 }
 
+/// GoodNotes 6 Scribble-to-Erase gesture detector:
+/// Detects rapid zig-zag scratch-out strokes (>= 3 sharp direction reversals > 125 deg)
+/// with dense self-overlap inside a compact bounding box.
+pub fn is_scribble_erase(points: &[Point]) -> bool {
+    if points.len() < 10 {
+        return false;
+    }
+
+    // Subsample segments >= 6px so tiny hand jitter does not count as reversals
+    let mut key_pts = vec![points[0]];
+    for &p in &points[1..] {
+        if dist(*key_pts.last().unwrap(), p) >= 6.0 {
+            key_pts.push(p);
+        }
+    }
+    if key_pts.len() < 6 {
+        return false;
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in &key_pts {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
+    let total_len = path_length(&key_pts);
+    if diag < 20.0 || total_len < diag * 2.2 {
+        return false;
+    }
+
+    let mut reversals = 0usize;
+    for win in key_pts.windows(3) {
+        let v1x = win[1].x - win[0].x;
+        let v1y = win[1].y - win[0].y;
+        let v2x = win[2].x - win[1].x;
+        let v2y = win[2].y - win[1].y;
+        let l1 = (v1x * v1x + v1y * v1y).sqrt();
+        let l2 = (v2x * v2x + v2y * v2y).sqrt();
+        if l1 > 4.0 && l2 > 4.0 {
+            let dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+            // cos(125 deg) ~= -0.57
+            if dot < -0.55 {
+                reversals += 1;
+            }
+        }
+    }
+
+    reversals >= 3
+}
+
 /// Detect clean geometric primitives (Line, Circle, Rectangle, Triangle) from raw freehand ink.
 pub fn recognize_shape(points: &[Point]) -> Option<(ShapeKind, Vec<Point>)> {
     if points.len() < 8 {
@@ -126,7 +181,6 @@ pub fn recognize_shape(points: &[Point]) -> Option<(ShapeKind, Vec<Point>)> {
     let height = (max_y - min_y).max(1.0);
     let diag = (width * width + height * height).sqrt();
 
-    // Closed shapes start & end relatively near each other
     if direct <= (diag * 0.32).max(36.0) {
         let cx = (min_x + max_x) * 0.5;
         let cy = (min_y + max_y) * 0.5;
@@ -143,7 +197,7 @@ pub fn recognize_shape(points: &[Point]) -> Option<(ShapeKind, Vec<Point>)> {
         let rel_std = variance.sqrt() / mean_r.max(1.0);
         let aspect = (width / height).max(height / width);
 
-        // 2. Circle / Ellipse
+        // 2. Circle
         if rel_std < 0.22 && aspect < 1.45 && mean_r > 14.0 {
             let steps = 42;
             let snapped = (0..=steps)
@@ -155,7 +209,7 @@ pub fn recognize_shape(points: &[Point]) -> Option<(ShapeKind, Vec<Point>)> {
             return Some((ShapeKind::Circle, snapped));
         }
 
-        // 3. Triangle detection: check apex vs opposite base before rectangle
+        // 3. Triangle detection
         let top_pts: Vec<f32> = points
             .iter()
             .filter(|p| p.y <= min_y + height * 0.25)
@@ -185,7 +239,7 @@ pub fn recognize_shape(points: &[Point]) -> Option<(ShapeKind, Vec<Point>)> {
             }
         }
 
-        // 4. Rectangle: close to bounding box perimeter and wide at both top & bottom
+        // 4. Rectangle
         let box_perimeter = 2.0 * (width + height);
         let len_ratio = total_len / box_perimeter.max(1.0);
         if (0.78..=1.28).contains(&len_ratio) {
@@ -246,6 +300,23 @@ mod tests {
             Point::new(260.0, 240.0, 0.5, 0),
         );
         assert_eq!(recognize_shape(&tri).map(|(k, _)| k), Some(ShapeKind::Triangle));
+    }
+
+    #[test]
+    fn scribble_erase_detects_zigzag_and_ignores_normal_strokes() {
+        let zigzag: Vec<Point> = (0..12)
+            .map(|i| {
+                let x = if i % 2 == 0 { 100.0 } else { 180.0 };
+                let y = 100.0 + i as f32 * 4.0;
+                Point::new(x, y, 0.6, i as u64 * 12)
+            })
+            .collect();
+        assert!(is_scribble_erase(&zigzag));
+
+        let line: Vec<Point> = (0..16)
+            .map(|i| Point::new(10.0 + i as f32 * 10.0, 20.0, 0.5, 0))
+            .collect();
+        assert!(!is_scribble_erase(&line));
     }
 
     #[test]

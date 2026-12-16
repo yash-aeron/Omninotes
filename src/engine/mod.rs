@@ -5,5 +5,6 @@ pub mod mcp;
 pub mod ollama;
 pub mod pdf;
 pub mod raster;
+pub mod security;
 pub mod shapes;
 pub mod storage;

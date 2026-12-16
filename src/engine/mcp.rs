@@ -5,6 +5,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::engine::security::{
+    read_bounded_bytes, validate_mcp_endpoint, validate_public_url, MAX_MATH_DEPTH,
+    MAX_MATH_EXPR_LEN, MAX_MCP_RESPONSE_BYTES, MAX_WEB_FETCH_BYTES,
+};
 use crate::engine::storage::{atomic_write_bytes, mcp_servers_file_path};
 use crate::model::{Notebook, Page, PaperPattern, PaperTheme};
 
@@ -73,6 +77,7 @@ impl McpAsyncWorker {
 
         std::thread::spawn(move || {
             let agent = ureq::AgentBuilder::new()
+                .redirects(0)
                 .timeout_connect(Duration::from_secs(5))
                 .timeout_read(Duration::from_secs(20))
                 .build();
@@ -83,14 +88,30 @@ impl McpAsyncWorker {
                         server_id,
                         endpoint,
                     } => {
+                        let valid_endpoint = match validate_mcp_endpoint(&endpoint) {
+                            Ok(u) => u,
+                            Err(err) => {
+                                let _ = tx_res.send(McpAsyncResult::ServerPinged {
+                                    server_id,
+                                    online: false,
+                                    discovered_tools: Vec::new(),
+                                    message: err,
+                                });
+                                continue;
+                            }
+                        };
                         let payload = serde_json::json!({
                             "jsonrpc": "2.0",
                             "id": 1,
                             "method": "tools/list",
                             "params": {}
                         });
-                        let res = match agent.post(&endpoint).send_json(payload) {
-                            Ok(resp) => match resp.into_json::<serde_json::Value>() {
+                        let res = match agent.post(&valid_endpoint).send_json(payload) {
+                            Ok(resp) => match read_bounded_bytes(resp.into_reader(), MAX_MCP_RESPONSE_BYTES)
+                                .and_then(|b| {
+                                    serde_json::from_slice::<serde_json::Value>(&b)
+                                        .map_err(|e| format!("Invalid JSON-RPC response: {e}"))
+                                }) {
                                 Ok(val) => {
                                     let mut tools = Vec::new();
                                     if let Some(arr) = val
@@ -107,7 +128,7 @@ impl McpAsyncWorker {
                                                         .and_then(|d| d.as_str())
                                                         .unwrap_or("External MCP tool")
                                                         .to_string(),
-                                                    server_name: endpoint.clone(),
+                                                    server_name: valid_endpoint.clone(),
                                                     sample_args: "{}".to_string(),
                                                 });
                                             }
@@ -120,11 +141,11 @@ impl McpAsyncWorker {
                                         discovered_tools: tools,
                                     }
                                 }
-                                Err(e) => McpAsyncResult::ServerPinged {
+                                Err(err) => McpAsyncResult::ServerPinged {
                                     server_id,
                                     online: false,
                                     discovered_tools: Vec::new(),
-                                    message: format!("Invalid JSON-RPC response: {e}"),
+                                    message: err,
                                 },
                             },
                             Err(e) => McpAsyncResult::ServerPinged {
@@ -143,6 +164,19 @@ impl McpAsyncWorker {
                         args_json,
                     } => {
                         let start = Instant::now();
+                        let valid_endpoint = match validate_mcp_endpoint(&endpoint) {
+                            Ok(u) => u,
+                            Err(err) => {
+                                let _ = tx_res.send(McpAsyncResult::ToolExecuted(McpExecutionRecord {
+                                    tool_name,
+                                    server_name,
+                                    success: false,
+                                    output: err,
+                                    elapsed_ms: start.elapsed().as_millis(),
+                                }));
+                                continue;
+                            }
+                        };
                         let args: serde_json::Value = serde_json::from_str(&args_json)
                             .unwrap_or_else(|_| serde_json::json!({}));
                         let payload = serde_json::json!({
@@ -154,8 +188,12 @@ impl McpAsyncWorker {
                                 "arguments": args
                             }
                         });
-                        let rec = match agent.post(&endpoint).send_json(payload) {
-                            Ok(resp) => match resp.into_json::<serde_json::Value>() {
+                        let rec = match agent.post(&valid_endpoint).send_json(payload) {
+                            Ok(resp) => match read_bounded_bytes(resp.into_reader(), MAX_MCP_RESPONSE_BYTES)
+                                .and_then(|b| {
+                                    serde_json::from_slice::<serde_json::Value>(&b)
+                                        .map_err(|e| format!("JSON decode error: {e}"))
+                                }) {
                                 Ok(v) => McpExecutionRecord {
                                     tool_name,
                                     server_name,
@@ -164,11 +202,11 @@ impl McpAsyncWorker {
                                         .unwrap_or_else(|_| v.to_string()),
                                     elapsed_ms: start.elapsed().as_millis(),
                                 },
-                                Err(e) => McpExecutionRecord {
+                                Err(err) => McpExecutionRecord {
                                     tool_name,
                                     server_name,
                                     success: false,
-                                    output: format!("JSON decode error: {e}"),
+                                    output: err,
                                     elapsed_ms: start.elapsed().as_millis(),
                                 },
                             },
@@ -184,9 +222,23 @@ impl McpAsyncWorker {
                     }
                     McpAsyncRequest::WebFetch { url } => {
                         let start = Instant::now();
-                        let rec = match agent.get(&url).call() {
-                            Ok(resp) => match resp.into_string() {
-                                Ok(body) => {
+                        let validated = match validate_public_url(&url) {
+                            Ok(u) => u,
+                            Err(err) => {
+                                let _ = tx_res.send(McpAsyncResult::ToolExecuted(McpExecutionRecord {
+                                    tool_name: "web_fetch".to_string(),
+                                    server_name: "Omninotes Core".to_string(),
+                                    success: false,
+                                    output: format!("Security block: {err}"),
+                                    elapsed_ms: start.elapsed().as_millis(),
+                                }));
+                                continue;
+                            }
+                        };
+                        let rec = match agent.get(validated.as_str()).call() {
+                            Ok(resp) => match read_bounded_bytes(resp.into_reader(), MAX_WEB_FETCH_BYTES) {
+                                Ok(bytes) => {
+                                    let body = String::from_utf8_lossy(&bytes);
                                     let stripped = strip_html_tags(&body);
                                     let truncated: String = stripped.chars().take(4000).collect();
                                     McpExecutionRecord {
@@ -197,11 +249,11 @@ impl McpAsyncWorker {
                                         elapsed_ms: start.elapsed().as_millis(),
                                     }
                                 }
-                                Err(e) => McpExecutionRecord {
+                                Err(err) => McpExecutionRecord {
                                     tool_name: "web_fetch".to_string(),
                                     server_name: "Omninotes Core".to_string(),
                                     success: false,
-                                    output: format!("Failed to read response body: {e}"),
+                                    output: err,
                                     elapsed_ms: start.elapsed().as_millis(),
                                 },
                             },
@@ -514,16 +566,15 @@ pub fn execute_builtin_tool(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                BuiltInOutcome::Immediate(McpExecutionRecord {
+            match validate_public_url(&url) {
+                Ok(validated) => BuiltInOutcome::AsyncWebFetch(validated.to_string()),
+                Err(err) => BuiltInOutcome::Immediate(McpExecutionRecord {
                     tool_name: "web_fetch".into(),
                     server_name: "Omninotes Core".into(),
                     success: false,
-                    output: "URL must start with http:// or https://".into(),
+                    output: format!("Blocked URL: {err}"),
                     elapsed_ms: start.elapsed().as_millis(),
-                })
-            } else {
-                BuiltInOutcome::AsyncWebFetch(url)
+                }),
             }
         }
         other => BuiltInOutcome::Immediate(McpExecutionRecord {
@@ -553,10 +604,19 @@ fn strip_html_tags(html: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Safe recursive-descent math expression evaluator (no shell or eval).
+/// Safe recursive-descent math expression evaluator with length & depth bounds.
 pub fn eval_math(expr: &str) -> Result<f64, String> {
+    if expr.len() > MAX_MATH_EXPR_LEN {
+        return Err(format!(
+            "Expression exceeds maximum length ({MAX_MATH_EXPR_LEN} chars)"
+        ));
+    }
     let tokens = tokenize_math(expr)?;
-    let mut parser = MathParser { tokens: &tokens, pos: 0 };
+    let mut parser = MathParser {
+        tokens: &tokens,
+        pos: 0,
+        depth: 0,
+    };
     let val = parser.parse_expr()?;
     if parser.pos < parser.tokens.len() {
         return Err(format!("Unexpected token at position {}", parser.pos));
@@ -632,6 +692,7 @@ fn tokenize_math(input: &str) -> Result<Vec<Tok>, String> {
 struct MathParser<'a> {
     tokens: &'a [Tok],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> MathParser<'a> {
@@ -639,22 +700,41 @@ impl<'a> MathParser<'a> {
         self.tokens.get(self.pos)
     }
 
-    fn parse_expr(&mut self) -> Result<f64, String> {
-        let mut lhs = self.parse_term()?;
-        while let Some(tok) = self.peek() {
-            match tok {
-                Tok::Plus => {
-                    self.pos += 1;
-                    lhs += self.parse_term()?;
-                }
-                Tok::Minus => {
-                    self.pos += 1;
-                    lhs -= self.parse_term()?;
-                }
-                _ => break,
-            }
+    fn enter(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_MATH_DEPTH {
+            return Err(format!(
+                "Expression nesting depth exceeded ({MAX_MATH_DEPTH})"
+            ));
         }
-        Ok(lhs)
+        Ok(())
+    }
+
+    fn exit(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn parse_expr(&mut self) -> Result<f64, String> {
+        self.enter()?;
+        let res = (|| {
+            let mut lhs = self.parse_term()?;
+            while let Some(tok) = self.peek() {
+                match tok {
+                    Tok::Plus => {
+                        self.pos += 1;
+                        lhs += self.parse_term()?;
+                    }
+                    Tok::Minus => {
+                        self.pos += 1;
+                        lhs -= self.parse_term()?;
+                    }
+                    _ => break,
+                }
+            }
+            Ok(lhs)
+        })();
+        self.exit();
+        res
     }
 
     fn parse_term(&mut self) -> Result<f64, String> {
@@ -696,7 +776,8 @@ impl<'a> MathParser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<f64, String> {
-        match self.peek() {
+        self.enter()?;
+        let res = match self.peek() {
             Some(Tok::Plus) => {
                 self.pos += 1;
                 self.parse_unary()
@@ -706,7 +787,9 @@ impl<'a> MathParser<'a> {
                 Ok(-self.parse_unary()?)
             }
             _ => self.parse_primary(),
-        }
+        };
+        self.exit();
+        res
     }
 
     fn parse_primary(&mut self) -> Result<f64, String> {
@@ -764,6 +847,28 @@ mod tests {
         assert!((eval_math("2 ^ 10").unwrap() - 1024.0).abs() < 1e-9);
         assert!(eval_math("10 / 0").is_err());
         assert!(eval_math("unknown_fn(5)").is_err());
+
+        // Deep nesting DoS protection
+        let deep = format!("{}1{}", "(".repeat(90), ")".repeat(90));
+        assert!(eval_math(&deep).is_err());
+    }
+
+    #[test]
+    fn web_fetch_rejects_ssrf_targets() {
+        let ws = WorkspaceData::default_initial();
+        let active_id = ws.active_notebook_id.clone();
+        match execute_builtin_tool(
+            "web_fetch",
+            r#"{"url": "http://169.254.169.254/latest/meta-data/"}"#,
+            &ws.notebooks,
+            &active_id,
+        ) {
+            BuiltInOutcome::Immediate(rec) => {
+                assert!(!rec.success);
+                assert!(rec.output.contains("Blocked"));
+            }
+            _ => panic!("expected blocked SSRF outcome"),
+        }
     }
 
     #[test]

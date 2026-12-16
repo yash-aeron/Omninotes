@@ -8,6 +8,8 @@ use crate::ui::theme::{ACCENT, DANGER, WARN};
 pub struct PagesPanelState {
     pub grid_view: bool,
     pub pinned_only: bool,
+    pub outline_view: bool,
+    pub new_tag_buf: String,
 }
 
 impl Default for PagesPanelState {
@@ -15,6 +17,8 @@ impl Default for PagesPanelState {
         Self {
             grid_view: true,
             pinned_only: false,
+            outline_view: false,
+            new_tag_buf: String::new(),
         }
     }
 }
@@ -27,6 +31,8 @@ pub enum PagesPanelAction {
     MoveDown(usize),
     TogglePin(usize),
     DeletePage(usize),
+    AddTagToActive(String),
+    RemoveTagFromActive(String),
     OpenAddPageModal,
     ImportPdf,
 }
@@ -41,9 +47,9 @@ pub fn show_pages_panel(
 
     egui::SidePanel::left("goodnotes_pages_panel")
         .resizable(true)
-        .default_width(268.0)
+        .default_width(276.0)
         .min_width(220.0)
-        .max_width(400.0)
+        .max_width(420.0)
         .frame(
             egui::Frame::new()
                 .fill(ctx.style().visuals.panel_fill)
@@ -52,13 +58,22 @@ pub fn show_pages_panel(
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Pages ({})", pages.len())).strong().size(14.0));
+                ui.label(
+                    RichText::new(format!("Pages ({})", pages.len()))
+                        .strong()
+                        .size(14.0),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.selectable_label(!state.grid_view, "List").clicked() {
-                        state.grid_view = false;
+                    if ui.selectable_label(state.outline_view, "Outline").clicked() {
+                        state.outline_view = !state.outline_view;
                     }
-                    if ui.selectable_label(state.grid_view, "Grid").clicked() {
-                        state.grid_view = true;
+                    if !state.outline_view {
+                        if ui.selectable_label(!state.grid_view, "List").clicked() {
+                            state.grid_view = false;
+                        }
+                        if ui.selectable_label(state.grid_view, "Grid").clicked() {
+                            state.grid_view = true;
+                        }
                     }
                     if ui
                         .selectable_label(state.pinned_only, "Pinned")
@@ -86,7 +101,42 @@ pub fn show_pages_panel(
                 }
             });
 
-            ui.add_space(8.0);
+            // Working Tags bar for the currently active page
+            if let Some(active_page) = pages.get(active_index) {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Tags:").size(11.0).weak());
+                    for tag in &active_page.tags {
+                        if ui
+                            .small_button(format!("#{tag} x"))
+                            .on_hover_text("Click to remove tag")
+                            .clicked()
+                        {
+                            action = PagesPanelAction::RemoveTagFromActive(tag.clone());
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let enter = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut state.new_tag_buf)
+                                .hint_text("Add #tag...")
+                                .desired_width(140.0),
+                        )
+                        .lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let add_clicked = ui.small_button("+ Tag").clicked();
+                    if (enter || add_clicked) && !state.new_tag_buf.trim().is_empty() {
+                        let clean = state.new_tag_buf.trim().trim_start_matches('#').to_string();
+                        if !clean.is_empty() {
+                            action = PagesPanelAction::AddTagToActive(clean);
+                        }
+                        state.new_tag_buf.clear();
+                    }
+                });
+            }
+
+            ui.add_space(6.0);
             ui.separator();
             ui.add_space(6.0);
 
@@ -95,7 +145,47 @@ pub fn show_pages_panel(
                     .filter(|&i| !state.pinned_only || pages[i].pinned)
                     .collect();
 
-                if state.grid_view {
+                if state.outline_view {
+                    // GoodNotes Outline & Bookmarks jump list
+                    ui.label(RichText::new("Pinned Bookmarks").strong().size(12.0));
+                    let mut has_pins = false;
+                    for (idx, p) in pages.iter().enumerate() {
+                        if p.pinned {
+                            has_pins = true;
+                            if ui
+                                .selectable_label(
+                                    idx == active_index,
+                                    format!("* Page {} — {}", idx + 1, p.title),
+                                )
+                                .clicked()
+                            {
+                                action = PagesPanelAction::SelectPage(idx);
+                            }
+                        }
+                    }
+                    if !has_pins {
+                        ui.label(RichText::new("No pinned pages yet.").size(11.0).weak());
+                    }
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("All Pages Outline").strong().size(12.0));
+                    for &idx in &indices {
+                        let p = &pages[idx];
+                        let tags_str = if p.tags.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", p.tags.join(", "))
+                        };
+                        if ui
+                            .selectable_label(
+                                idx == active_index,
+                                format!("{}. {}{}", idx + 1, p.title, tags_str),
+                            )
+                            .clicked()
+                        {
+                            action = PagesPanelAction::SelectPage(idx);
+                        }
+                    }
+                } else if state.grid_view {
                     egui::Grid::new("pages_thumb_grid")
                         .num_columns(2)
                         .spacing(Vec2::new(10.0, 12.0))
@@ -158,62 +248,68 @@ fn draw_page_thumb_card(
             let thumb_h = (thumb_w * aspect).round();
             let scale = thumb_w / page.width.max(1.0);
 
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::click());
-            let painter = ui.painter_at(rect);
-            paint_paper_template(&painter, rect, scale, page.pattern, page.theme, true);
+            ui.vertical(|ui| {
+                ui.set_width(thumb_w);
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::click());
+                let painter = ui.painter_at(rect);
+                paint_paper_template(&painter, rect, scale, page.pattern, page.theme, true);
 
-            // Live miniature vector strokes preview!
-            for stroke in page.strokes.iter().take(120) {
-                let ribbon = build_stroke_ribbon(&stroke.points, &stroke.style);
-                let col = stroke_color_with_opacity(&stroke.style, 1.0);
-                let mesh = ribbon_to_egui_mesh(&ribbon, col, rect.min, scale);
-                if !mesh.indices.is_empty() {
-                    painter.add(Shape::mesh(mesh));
+                for stroke in page.strokes.iter().take(120) {
+                    let ribbon = build_stroke_ribbon(&stroke.points, &stroke.style);
+                    let col = stroke_color_with_opacity(&stroke.style, 1.0);
+                    let mesh = ribbon_to_egui_mesh(&ribbon, col, rect.min, scale);
+                    if !mesh.indices.is_empty() {
+                        painter.add(Shape::mesh(mesh));
+                    }
                 }
-            }
 
-            if page.pinned {
-                painter.circle_filled(
-                    Pos2::new(rect.right() - 8.0, rect.top() + 8.0),
-                    4.0,
-                    WARN,
-                );
-            }
+                if page.pinned {
+                    painter.circle_filled(
+                        Pos2::new(rect.right() - 8.0, rect.top() + 8.0),
+                        4.0,
+                        WARN,
+                    );
+                }
 
-            if resp.clicked() {
-                *action = PagesPanelAction::SelectPage(idx);
-            }
+                if resp.clicked() {
+                    *action = PagesPanelAction::SelectPage(idx);
+                }
 
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
+                ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!("{}. {}", idx + 1, truncate(&page.title, 11)))
+                    RichText::new(format!("{}. {}", idx + 1, truncate(&page.title, 12)))
                         .size(11.0)
                         .strong(),
                 );
-            });
-            ui.horizontal(|ui| {
-                if ui.small_button(if page.pinned { "★" } else { "☆" }).on_hover_text("Pin").clicked() {
-                    *action = PagesPanelAction::TogglePin(idx);
-                }
-                if ui.small_button("Dup").on_hover_text("Duplicate page").clicked() {
-                    *action = PagesPanelAction::DuplicatePage(idx);
-                }
-                if idx > 0 && ui.small_button("↑").on_hover_text("Move Up").clicked() {
-                    *action = PagesPanelAction::MoveUp(idx);
-                }
-                if idx + 1 < total_pages && ui.small_button("↓").on_hover_text("Move Down").clicked() {
-                    *action = PagesPanelAction::MoveDown(idx);
-                }
-                if total_pages > 1
-                    && ui
-                        .small_button(RichText::new("×").color(DANGER))
-                        .on_hover_text("Delete Page")
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button(if page.pinned { "*" } else { "o" })
+                        .on_hover_text("Pin / Bookmark")
                         .clicked()
-                {
-                    *action = PagesPanelAction::DeletePage(idx);
-                }
+                    {
+                        *action = PagesPanelAction::TogglePin(idx);
+                    }
+                    if ui.small_button("Dup").on_hover_text("Duplicate page").clicked() {
+                        *action = PagesPanelAction::DuplicatePage(idx);
+                    }
+                    if idx > 0 && ui.small_button("^").on_hover_text("Move Up").clicked() {
+                        *action = PagesPanelAction::MoveUp(idx);
+                    }
+                    if idx + 1 < total_pages
+                        && ui.small_button("v").on_hover_text("Move Down").clicked()
+                    {
+                        *action = PagesPanelAction::MoveDown(idx);
+                    }
+                    if total_pages > 1
+                        && ui
+                            .small_button(RichText::new("x").color(DANGER))
+                            .on_hover_text("Delete Page")
+                            .clicked()
+                    {
+                        *action = PagesPanelAction::DeletePage(idx);
+                    }
+                });
             });
         });
 }
@@ -246,14 +342,14 @@ fn draw_page_list_row(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if total_pages > 1
-                        && ui.small_button(RichText::new("×").color(DANGER)).clicked()
+                        && ui.small_button(RichText::new("x").color(DANGER)).clicked()
                     {
                         *action = PagesPanelAction::DeletePage(idx);
                     }
                     if ui.small_button("Dup").clicked() {
                         *action = PagesPanelAction::DuplicatePage(idx);
                     }
-                    if ui.small_button(if page.pinned { "★" } else { "☆" }).clicked() {
+                    if ui.small_button(if page.pinned { "*" } else { "o" }).clicked() {
                         *action = PagesPanelAction::TogglePin(idx);
                     }
                 });
@@ -276,7 +372,7 @@ fn truncate(s: &str, max_chars: usize) -> String {
         s.to_string()
     } else {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
+        out.push_str("..");
         out
     }
 }

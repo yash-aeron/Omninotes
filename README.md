@@ -2,40 +2,35 @@
 
 > **Pure Rust Stylus-First AI Notes & Digital Stationery Studio**
 
-Omninotes v2.0 is a native desktop note-taking studio written in **100% Pure Rust** using **egui / eframe**, **tiny-skia**, and **lopdf**—with zero Electron, Node.js, or WebView runtime overhead.
+Omninotes v2.1 is a native desktop note-taking studio written in **100% Pure Rust** using **egui / eframe**, **tiny-skia**, and **lopdf**—with zero Electron, Node.js, or WebView runtime overhead.
 
 ---
 
 ## Core Capabilities
 
-### 1. Pressure & Velocity-Sensitive Stylus Ink Engine (`src/engine/ink.rs`)
+### 1. Pressure & Velocity-Sensitive Stylus Ink Engine (`src/engine/ink.rs`, `src/ui/canvas.rs`)
 - **Variable-Width Ribbon Pipeline:** Smooth EMA streamline filtering and perpendicular normal ribbons with rounded caps rendered directly as GPU triangle-strip meshes.
-- **Stylus Tools:** Ballpoint, Fountain Pen (tapered start/end), Calligraphy (chisel-nib directional width), Brush, Semi-transparent Highlighter, Segment-Accurate Precision Eraser, Freeform Lasso Selection (Move, Duplicate, Recolor, Delete), Direct Geometric Shape Tool, Editable Text Blocks, Syntax Code Blocks, and Image Insertion.
+- **Stylus & Presentation Tools:** Ballpoint, Fountain Pen, Calligraphy, Brush, Semi-transparent Highlighter, Segment-Accurate Precision Eraser, **Scribble-to-Erase** zig-zag gesture, **Laser Pointer** (Trail & Dot modes), **Active-Recall Study Tape** (click to hide/reveal), **Precision Zoom Writing Box** (`2.4x`), **Rotatable Straightedge Ruler**, Freeform Lasso (Move, Scale, Width, Recolor, Duplicate, Save as Element, Delete), Geometric Shapes, Editable Text Blocks, Code Blocks, and Images.
 - **Auto-Shape Snapping:** Real-time recognition and snapping for Lines, Rectangles, Circles, and Triangles.
 
-### 2. GoodNotes-Style Pages Drawer & Stationery Templates (`src/ui/pages_panel.rs`, `src/ui/templates.rs`)
-- **Live Vector Thumbnails:** Grid and List views rendering live miniature vector handwriting previews on A4 sheets.
-- **Page Management:** Instant page jumping, pinning/bookmarking, duplication, reordering (`↑` / `↓`), and safe deletion.
-- **11 Stationery Templates:** Blank Canvas, College Ruled, Square Grid, Bullet Dot Grid, Cornell Notes, Isometric Grid, Music Manuscript, Daily Reflection, Meeting Minutes, Lecture Notes, and Code & Ink Split.
-- **5 Paper Themes:** Clean White, Warm Ivory, Legal Yellow, Dark Slate, and OLED Black.
+### 2. GoodNotes-Style Library, Multi-Tab Notebooks, Elements & Flashcards
+- **Library Shelf & Folders:** Grid and List views organized by Folders, search across titles/tags/notes/PDFs, JSON backup/restore, and **Apple Notes-style Password-Locked Notebooks** (salted 100k-round SHA-256).
+- **Multi-Tab Notebooks & Pages Drawer:** Open multiple notebooks in tabs, view live miniature vector page thumbnails (Grid, List, and **Outline / Bookmarks** views), manage **Page Tags**, pin/reorder/duplicate pages, or toggle **Read-Only Mode**.
+- **Elements & Stickers:** Built-in sticky notes, study badges, checklists, stars, and reusable custom ink Elements saved from Lasso selections.
+- **Study Flashcards (`src/ui/flashcards.rs`):** Built-in Leitner spaced-repetition deck (`Again` / `Good` / `Easy`) with one-click Q/A import from AI outputs.
+- **11 Stationery Templates & 5 Paper Themes:** Blank, College Ruled, Square Grid, Bullet Dot Grid, Cornell Notes, Isometric Grid, Music Manuscript, Daily Reflection, Meeting Minutes, Lecture Notes, and Code & Ink Split across White, Ivory, Legal Yellow, Dark Slate, and OLED Black.
 
 ### 3. Pure-Rust PDF Import & Multi-Format Export (`src/engine/pdf.rs`, `src/engine/export.rs`, `src/engine/raster.rs`)
-- **PDF Import:** Parse PDFs via `lopdf` into annotatable pages with extracted text.
+- **PDF Import:** Parse PDFs via `lopdf` (`0.48`) into annotatable pages with extracted text.
 - **Export Formats:** Multi-page vector PDF (`.pdf`), standalone vector SVG (`.svg`), high-DPI raster PNG (`.png`), and structured Markdown (`.md`).
 
-### 4. Offline Ollama Vision & Reasoning (`src/engine/ollama.rs`)
-- Connects asynchronously to local Ollama (`http://localhost:11434`, configurable).
-- Rasterizes the active ink canvas via `tiny-skia` to PNG and sends it to local vision models (`moondream`, `llava`, `llama3.2-vision`) for handwriting OCR, action-item extraction, math solving, flashcards, and summarization.
-- Stamp AI responses directly onto the canvas as editable text blocks.
+### 4. Offline Ollama Vision & Model Context Protocol (`src/engine/ollama.rs`, `src/engine/mcp.rs`)
+- **Ollama Second Brain:** Rasterizes ink via `tiny-skia` to PNG for local Vision OCR (`moondream`, `llava`, `llama3.2-vision`), action items, math solving, flashcards, summarization, and chat. Remote Ollama hosts are blocked by default unless explicitly opted in.
+- **MCP Hub:** Built-in `notes_search`, `notes_read_page`, `notes_create_page`, depth-bounded recursive-descent `calculator`, and SSRF-hardened `web_fetch`, plus external HTTP/JSON-RPC MCP server discovery.
 
-### 5. Model Context Protocol (MCP) Hub (`src/engine/mcp.rs`)
-- Built-in tools: `notes_search`, `notes_read_page`, `notes_create_page`, safe recursive-descent `calculator`, and `web_fetch`.
-- Connect custom external HTTP/JSON-RPC MCP servers (`tools/list` discovery and `tools/call` execution).
-
-### 6. Atomic Persistence, Layers, Snapshots & Time-Lapse
-- **OS-Native Atomic Storage:** Saves workspace JSON safely via temp-file + rename in the platform data directory, plus manual JSON backup/restore.
-- **Layers & Version Snapshots:** Multi-layer visibility/lock/opacity controls and page-level snapshot restore.
-- **Time-Lapse Replay:** Animated stroke-by-stroke playback with `1x`–`10x` speed control.
+### 5. Security & Crash-Safe Storage (`src/engine/security.rs`, `src/engine/storage.rs`)
+- **Crash-Safe Atomic Persistence:** Unique temp-file writes with automatic `.bak` backup recovery and size-capped imports (`50 MB` backup/PDF, `15 MB` image, `200` PDF pages).
+- **Network & Input Hardening:** SSRF IP/hostname filtering (blocks loopback, RFC1918, link-local/IMDS, and IPv4-mapped IPv6), disabled blind HTTP redirects, bounded network reads, filename/device-name sanitization, SVG/XML escaping, and numeric/coordinate clamping on imported workspaces.
 
 ---
 
@@ -51,7 +46,7 @@ Omninotes v2.0 is a native desktop note-taking studio written in **100% Pure Rus
 cargo test
 
 # Run linter
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 
 # Run in debug mode
 cargo run
@@ -68,14 +63,17 @@ The release binary is output to `target/release/omninotes.exe` (or `target/relea
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl + K` | Open Global Command Palette |
-| `Ctrl + P` | Toggle Pages Thumbnail Drawer |
+| `Ctrl + P` | Toggle Pages Thumbnail & Outline Drawer |
 | `Ctrl + B` | Toggle Notebooks & Sections Sidebar |
 | `Ctrl + Shift + N` | Add New Page with Stationery Template |
+| `Ctrl + Shift + M` | Toggle Precision Zoom Writing Box |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo |
-| `1` – `8` | Quick-switch Stylus Tools |
+| `1` – `8` | Quick-switch Pen, Eraser, Lasso & Shape Tools |
+| `T` / `L` | Switch to Study Tape / Laser Pointer |
 | `Space` *(Hold)* / Middle Drag | Pan Canvas |
 | `Ctrl + Scroll` | Zoom Canvas |
 | `Ctrl + 0` | Reset Zoom & Pan |
+| `Esc` | Dismiss Open Modal |
 | `F11` | Distraction-Free Focus Mode |
 
 ---

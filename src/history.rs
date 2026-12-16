@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use crate::model::{CanvasLayer, CodeBlock, ImageElement, Page, Stroke, TextBlock};
+use crate::model::{
+    CanvasLayer, CodeBlock, ImageElement, Page, StickerElement, Stroke, TapeStrip, TextBlock,
+};
 
 const MAX_HISTORY_PER_PAGE: usize = 100;
 
@@ -10,6 +12,8 @@ pub struct PageContentState {
     pub text_blocks: Vec<TextBlock>,
     pub code_blocks: Vec<CodeBlock>,
     pub images: Vec<ImageElement>,
+    pub tape_strips: Vec<TapeStrip>,
+    pub stickers: Vec<StickerElement>,
     pub layers: Vec<CanvasLayer>,
     pub active_layer_id: String,
 }
@@ -21,6 +25,8 @@ impl PageContentState {
             text_blocks: page.text_blocks.clone(),
             code_blocks: page.code_blocks.clone(),
             images: page.images.clone(),
+            tape_strips: page.tape_strips.clone(),
+            stickers: page.stickers.clone(),
             layers: page.layers.clone(),
             active_layer_id: page.active_layer_id.clone(),
         }
@@ -31,6 +37,8 @@ impl PageContentState {
         page.text_blocks = self.text_blocks.clone();
         page.code_blocks = self.code_blocks.clone();
         page.images = self.images.clone();
+        page.tape_strips = self.tape_strips.clone();
+        page.stickers = self.stickers.clone();
         page.layers = self.layers.clone();
         page.active_layer_id = self.active_layer_id.clone();
         page.touch();

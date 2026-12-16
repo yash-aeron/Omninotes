@@ -3,6 +3,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::security::{
+    read_bounded_bytes, validate_ollama_host, MAX_OLLAMA_RESPONSE_BYTES,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiMode {
     Transcribe,
@@ -35,7 +39,7 @@ impl AiMode {
                 "Read any mathematical expressions or equations in the notes, show step-by-step solutions, and give the final simplified answer. Context:\n{context}"
             ),
             AiMode::StudyFlashcards => format!(
-                "Create 5 concise Q&A study flashcards in Markdown from the concepts in these notes. Context:\n{context}"
+                "Create 5 concise Q&A study flashcards formatted strictly as lines starting with 'Q: ...' followed by 'A: ...' from these notes. Context:\n{context}"
             ),
             AiMode::Summarize => format!(
                 "Provide a crisp structured summary with key takeaways and concepts from these notes. Context:\n{context}"
@@ -55,9 +59,11 @@ pub struct ChatMessage {
 pub enum OllamaRequest {
     CheckModels {
         host: String,
+        allow_remote: bool,
     },
     Generate {
         host: String,
+        allow_remote: bool,
         model: String,
         prompt: String,
         image_base64: Option<String>,
@@ -107,26 +113,41 @@ impl OllamaClient {
 
         std::thread::spawn(move || {
             let agent = ureq::AgentBuilder::new()
+                .redirects(0)
                 .timeout_connect(Duration::from_secs(4))
                 .timeout_read(Duration::from_secs(90))
                 .build();
 
             while let Ok(req) = rx_req.recv() {
                 match req {
-                    OllamaRequest::CheckModels { host } => {
-                        let base = host.trim_end_matches('/');
+                    OllamaRequest::CheckModels { host, allow_remote } => {
+                        let base = match validate_ollama_host(&host, allow_remote) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                let _ = tx_res.send(OllamaResponse::ModelsChecked {
+                                    connected: false,
+                                    models: Vec::new(),
+                                    error: Some(err),
+                                });
+                                continue;
+                            }
+                        };
                         let url = format!("{base}/api/tags");
                         let res = match agent.get(&url).call() {
-                            Ok(resp) => match resp.into_json::<TagsResponse>() {
+                            Ok(resp) => match read_bounded_bytes(resp.into_reader(), MAX_OLLAMA_RESPONSE_BYTES)
+                                .and_then(|b| {
+                                    serde_json::from_slice::<TagsResponse>(&b)
+                                        .map_err(|e| format!("Invalid Ollama response: {e}"))
+                                }) {
                                 Ok(parsed) => OllamaResponse::ModelsChecked {
                                     connected: true,
                                     models: parsed.models.into_iter().map(|m| m.name).collect(),
                                     error: None,
                                 },
-                                Err(e) => OllamaResponse::ModelsChecked {
+                                Err(err) => OllamaResponse::ModelsChecked {
                                     connected: false,
                                     models: Vec::new(),
-                                    error: Some(format!("Invalid Ollama response: {e}")),
+                                    error: Some(err),
                                 },
                             },
                             Err(e) => OllamaResponse::ModelsChecked {
@@ -141,12 +162,24 @@ impl OllamaClient {
                     }
                     OllamaRequest::Generate {
                         host,
+                        allow_remote,
                         model,
                         prompt,
                         image_base64,
                         is_transcription,
                     } => {
-                        let base = host.trim_end_matches('/');
+                        let base = match validate_ollama_host(&host, allow_remote) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                let _ = tx_res.send(OllamaResponse::Generated {
+                                    model,
+                                    reply: String::new(),
+                                    is_transcription,
+                                    error: Some(err),
+                                });
+                                continue;
+                            }
+                        };
                         let url = format!("{base}/api/generate");
                         let mut body = serde_json::json!({
                             "model": model,
@@ -158,7 +191,11 @@ impl OllamaClient {
                         }
 
                         let res = match agent.post(&url).send_json(body) {
-                            Ok(resp) => match resp.into_json::<GenerateResponse>() {
+                            Ok(resp) => match read_bounded_bytes(resp.into_reader(), MAX_OLLAMA_RESPONSE_BYTES)
+                                .and_then(|b| {
+                                    serde_json::from_slice::<GenerateResponse>(&b)
+                                        .map_err(|e| format!("Decode error: {e}"))
+                                }) {
                                 Ok(parsed) => {
                                     if let Some(err) = parsed.error {
                                         OllamaResponse::Generated {
@@ -176,11 +213,11 @@ impl OllamaClient {
                                         }
                                     }
                                 }
-                                Err(e) => OllamaResponse::Generated {
+                                Err(err) => OllamaResponse::Generated {
                                     model,
                                     reply: String::new(),
                                     is_transcription,
-                                    error: Some(format!("Decode error: {e}")),
+                                    error: Some(err),
                                 },
                             },
                             Err(e) => OllamaResponse::Generated {
@@ -201,15 +238,17 @@ impl OllamaClient {
         Self { tx_req, rx_res }
     }
 
-    pub fn check_models(&self, host: &str) {
+    pub fn check_models(&self, host: &str, allow_remote: bool) {
         let _ = self.tx_req.send(OllamaRequest::CheckModels {
             host: host.to_string(),
+            allow_remote,
         });
     }
 
     pub fn generate(
         &self,
         host: &str,
+        allow_remote: bool,
         model: &str,
         prompt: String,
         image_base64: Option<String>,
@@ -217,6 +256,7 @@ impl OllamaClient {
     ) {
         let _ = self.tx_req.send(OllamaRequest::Generate {
             host: host.to_string(),
+            allow_remote,
             model: model.to_string(),
             prompt,
             image_base64,

@@ -1,8 +1,7 @@
-use chrono::{DateTime, Local};
 use eframe::egui::{self, Color32, CornerRadius, Key, Margin, RichText, Stroke, Vec2};
 
 use crate::engine::mcp::{McpExecutionRecord, McpServerConfig, McpToolInfo};
-use crate::model::{Page, PaperPattern, PaperTheme};
+use crate::model::{format_ts_full, Page, PaperPattern, PaperTheme};
 use crate::ui::templates::paint_paper_template;
 use crate::ui::theme::{ACCENT, DANGER, SUCCESS};
 
@@ -491,9 +490,7 @@ pub fn show_history_modal(
             } else {
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     for snap in page.snapshots.iter().rev() {
-                        let ts = DateTime::from_timestamp_millis(snap.timestamp)
-                            .map(|dt| dt.with_timezone(&Local).format("%b %d %H:%M:%S").to_string())
-                            .unwrap_or_default();
+                        let ts = format_ts_full(snap.timestamp);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&snap.label).strong());
                             ui.label(
@@ -570,8 +567,9 @@ pub fn show_mcp_modal(
     egui::Window::new("Model Context Protocol (MCP) Hub")
         .open(&mut open)
         .collapsible(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .default_width(680.0)
-        .default_height(480.0)
+        .default_height(460.0)
         .show(ctx, |ui| {
             ui.columns(2, |cols| {
                 // Left column: Tools & Runner
@@ -584,7 +582,7 @@ pub fn show_mcp_modal(
 
                 egui::ScrollArea::vertical()
                     .id_salt("mcp_tools_scroll")
-                    .max_height(190.0)
+                    .max_height(215.0)
                     .show(&mut cols[0], |ui| {
                         for tool in &all_tools {
                             let active = state.selected_tool == tool.name;
@@ -603,6 +601,7 @@ pub fn show_mcp_modal(
                         }
                     });
 
+                cols[0].add_space(4.0);
                 cols[0].separator();
                 cols[0].label(RichText::new("Arguments (JSON)").strong().size(12.0));
                 cols[0].add(

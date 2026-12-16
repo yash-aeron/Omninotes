@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use eframe::egui::{self, Color32, CornerRadius, Key, Margin, RichText, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Key, Margin, RichText, Stroke, Vec2};
 use uuid::Uuid;
 
 use crate::engine::export::{
@@ -16,14 +17,21 @@ use crate::engine::ollama::{
 };
 use crate::engine::pdf::import_pdf_file;
 use crate::engine::raster::render_page_to_png;
+use crate::engine::security::{
+    hash_password, sanitize_filename, verify_password, MAX_BACKUP_BYTES, MAX_IMAGE_BYTES,
+};
 use crate::engine::storage::{load_workspace, save_workspace};
 use crate::history::{PageContentState, PageHistory};
 use crate::model::{
-    ImageElement, Notebook, Page, PageSnapshot, PaperPattern, PaperTheme, PenType, Section,
-    ShapeKind, StrokeStyle, TextBlock, UiTheme, ViewMode, WorkspaceData,
+    now_ms, CustomElement, ImageElement, Notebook, Page, PageSnapshot, PaperPattern, PaperTheme,
+    PenType, Section, ShapeKind, StickerElement, StickerKind, StrokeStyle, TextBlock, UiTheme,
+    ViewMode, WorkspaceData,
 };
 use crate::ui::ai_panel::{show_ai_panel, AiPanelAction, AiPanelState};
 use crate::ui::canvas::{show_stylus_canvas, CanvasEvent, CanvasUiState};
+use crate::ui::flashcards::{
+    parse_flashcards_from_ai_text, show_flashcards_modal, FlashcardsModalState,
+};
 use crate::ui::library::{show_library_view, LibraryAction, LibraryUiState};
 use crate::ui::modals::{
     show_add_page_modal, show_command_palette, show_history_modal, show_layers_window,
@@ -41,6 +49,37 @@ enum AppScreen {
     Editor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockPromptPurpose {
+    UnlockToOpen,
+    SetPassword,
+    RemovePassword,
+}
+
+struct LockModalState {
+    is_open: bool,
+    notebook_id: String,
+    notebook_title: String,
+    purpose: LockPromptPurpose,
+    password_buf: String,
+    confirm_buf: String,
+    error_msg: Option<String>,
+}
+
+impl Default for LockModalState {
+    fn default() -> Self {
+        Self {
+            is_open: false,
+            notebook_id: String::new(),
+            notebook_title: String::new(),
+            purpose: LockPromptPurpose::UnlockToOpen,
+            password_buf: String::new(),
+            confirm_buf: String::new(),
+            error_msg: None,
+        }
+    }
+}
+
 pub struct OmninotesApp {
     workspace: WorkspaceData,
     screen: AppScreen,
@@ -54,6 +93,9 @@ pub struct OmninotesApp {
     show_history_modal: bool,
     history_label_buf: String,
     is_focus_mode: bool,
+    read_only_mode: bool,
+    unlocked_notebook_ids: HashSet<String>,
+    lock_modal: LockModalState,
 
     library_state: LibraryUiState,
     canvas_state: CanvasUiState,
@@ -63,6 +105,7 @@ pub struct OmninotesApp {
     cmd_palette: CommandPaletteState,
     add_page_modal: AddPageModalState,
     timelapse_state: TimeLapseState,
+    flashcards_state: FlashcardsModalState,
     mcp_modal: McpModalState,
     builtin_tools: Vec<McpToolInfo>,
 
@@ -94,6 +137,9 @@ impl OmninotesApp {
             show_history_modal: false,
             history_label_buf: String::new(),
             is_focus_mode: false,
+            read_only_mode: false,
+            unlocked_notebook_ids: HashSet::new(),
+            lock_modal: LockModalState::default(),
 
             library_state: LibraryUiState::default(),
             canvas_state: CanvasUiState::default(),
@@ -103,6 +149,7 @@ impl OmninotesApp {
             cmd_palette: CommandPaletteState::default(),
             add_page_modal: AddPageModalState::default(),
             timelapse_state: TimeLapseState::default(),
+            flashcards_state: FlashcardsModalState::default(),
             mcp_modal: McpModalState::new(servers),
             builtin_tools: built_in_tools(),
 
@@ -157,12 +204,55 @@ impl OmninotesApp {
 
     fn sync_default_ink_for_page(&mut self) {
         let pal = self.active_page().theme.palette();
-        // Switch obsidian/white ink automatically if user is using default ink across light/dark paper
         if (pal.is_dark && self.style.color == [24, 32, 48, 255])
             || (!pal.is_dark && self.style.color[0] > 230 && self.style.color[1] > 230)
         {
             self.style.color = pal.default_ink;
         }
+    }
+
+    fn ensure_tab_open(&mut self, nb_id: &str) {
+        if !self.workspace.open_notebook_tabs.iter().any(|t| t == nb_id) {
+            self.workspace.open_notebook_tabs.push(nb_id.to_string());
+        }
+    }
+
+    fn try_open_notebook(&mut self, nb_id: String, target_page: Option<(String, usize)>) {
+        let Some(nb) = self.workspace.notebooks.iter().find(|n| n.id == nb_id) else {
+            return;
+        };
+        if nb.is_locked() && !self.unlocked_notebook_ids.contains(&nb_id) {
+            self.lock_modal = LockModalState {
+                is_open: true,
+                notebook_id: nb.id.clone(),
+                notebook_title: nb.title.clone(),
+                purpose: LockPromptPurpose::UnlockToOpen,
+                password_buf: String::new(),
+                confirm_buf: String::new(),
+                error_msg: None,
+            };
+            return;
+        }
+        self.workspace.active_notebook_id = nb_id.clone();
+        self.ensure_tab_open(&nb_id);
+        if let Some((sec_id, p_idx)) = target_page {
+            let nb_mut = self.active_nb_mut();
+            nb_mut.active_section_id = sec_id;
+            let sec = nb_mut.active_section_mut();
+            sec.active_page_index = p_idx.min(sec.pages.len().saturating_sub(1));
+        }
+        self.screen = AppScreen::Editor;
+        self.sync_default_ink_for_page();
+    }
+
+    fn any_modal_open(&self) -> bool {
+        self.cmd_palette.is_open
+            || self.add_page_modal.is_open
+            || self.mcp_modal.is_open
+            || self.show_history_modal
+            || self.flashcards_state.is_open
+            || self.lock_modal.is_open
+            || self.show_layers
     }
 
     fn poll_background_workers(&mut self) {
@@ -176,9 +266,12 @@ impl OmninotesApp {
                     self.ai_state.ollama_connected = Some(connected);
                     self.ai_state.available_models = models.clone();
                     if connected {
-                        self.ai_state.selected_model =
-                            pick_vision_model(&models, &self.workspace.settings.preferred_ocr_model);
-                        self.ai_state.status_message = format!("{} local models ready", models.len());
+                        self.ai_state.selected_model = pick_vision_model(
+                            &models,
+                            &self.workspace.settings.preferred_ocr_model,
+                        );
+                        self.ai_state.status_message =
+                            format!("{} local models ready", models.len());
                     } else if let Some(err) = error {
                         self.ai_state.status_message = err;
                     }
@@ -196,7 +289,7 @@ impl OmninotesApp {
                             is_user: false,
                             content: err,
                             model: Some(model),
-                            timestamp: chrono::Utc::now().timestamp_millis(),
+                            timestamp: now_ms(),
                         });
                     } else {
                         self.ai_state.status_message = format!("Completed with {model}");
@@ -210,7 +303,7 @@ impl OmninotesApp {
                             is_user: false,
                             content: reply,
                             model: Some(model),
-                            timestamp: chrono::Utc::now().timestamp_millis(),
+                            timestamp: now_ms(),
                         });
                     }
                 }
@@ -225,7 +318,12 @@ impl OmninotesApp {
                     discovered_tools,
                     message,
                 } => {
-                    if let Some(srv) = self.mcp_modal.servers.iter_mut().find(|s| s.id == server_id) {
+                    if let Some(srv) = self
+                        .mcp_modal
+                        .servers
+                        .iter_mut()
+                        .find(|s| s.id == server_id)
+                    {
                         srv.status = if online {
                             format!("online: {message}")
                         } else {
@@ -247,7 +345,45 @@ impl OmninotesApp {
         }
     }
 
+    fn close_major_modals(&mut self) {
+        self.add_page_modal.is_open = false;
+        self.flashcards_state.is_open = false;
+        self.mcp_modal.is_open = false;
+        self.show_history_modal = false;
+    }
+
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.cmd_palette.is_open {
+                self.cmd_palette.is_open = false;
+                return;
+            }
+            if self.lock_modal.is_open {
+                self.lock_modal.is_open = false;
+                return;
+            }
+            if self.add_page_modal.is_open {
+                self.add_page_modal.is_open = false;
+                return;
+            }
+            if self.flashcards_state.is_open {
+                self.flashcards_state.is_open = false;
+                return;
+            }
+            if self.mcp_modal.is_open {
+                self.mcp_modal.is_open = false;
+                return;
+            }
+            if self.show_history_modal {
+                self.show_history_modal = false;
+                return;
+            }
+            if self.show_layers {
+                self.show_layers = false;
+                return;
+            }
+        }
+
         let wants_kb = ctx.wants_keyboard_input();
         let ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
         let shift = ctx.input(|i| i.modifiers.shift);
@@ -272,6 +408,9 @@ impl OmninotesApp {
         }
         if ctrl && shift && ctx.input(|i| i.key_pressed(Key::N)) {
             self.open_add_page_modal();
+        }
+        if ctrl && shift && ctx.input(|i| i.key_pressed(Key::M)) {
+            self.canvas_state.zoom_window_open = !self.canvas_state.zoom_window_open;
         }
         if ctrl && ctx.input(|i| i.key_pressed(Key::Z)) && !wants_kb {
             if shift {
@@ -303,6 +442,10 @@ impl OmninotesApp {
                 Some(PenType::Lasso)
             } else if ctx.input(|i| i.key_pressed(Key::Num8)) {
                 Some(PenType::Shape)
+            } else if ctx.input(|i| i.key_pressed(Key::T)) {
+                Some(PenType::Tape)
+            } else if ctx.input(|i| i.key_pressed(Key::L)) {
+                Some(PenType::Laser)
             } else {
                 None
             };
@@ -345,6 +488,7 @@ impl OmninotesApp {
             let cur = self.active_page();
             (cur.pattern, cur.theme)
         };
+        self.close_major_modals();
         self.add_page_modal.pattern = pattern;
         self.add_page_modal.theme = theme;
         self.add_page_modal.title.clear();
@@ -365,7 +509,7 @@ impl OmninotesApp {
                         sec.pages.insert(insert_at + offset, p);
                     }
                     sec.active_page_index = insert_at;
-                    self.active_nb_mut().updated_at = chrono::Utc::now().timestamp_millis();
+                    self.active_nb_mut().updated_at = now_ms();
                     self.mark_dirty();
                     self.set_toast(format!("Imported {count} PDF page(s)"));
                 }
@@ -386,7 +530,7 @@ impl OmninotesApp {
                         .and_then(|s| s.to_str())
                         .unwrap_or("Imported PDF")
                         .to_string();
-                    let now = chrono::Utc::now().timestamp_millis();
+                    let now = now_ms();
                     let sec = Section {
                         id: Uuid::new_v4().to_string(),
                         title: "PDF Document".to_string(),
@@ -397,6 +541,9 @@ impl OmninotesApp {
                         id: Uuid::new_v4().to_string(),
                         title,
                         color: [59, 130, 246, 255],
+                        folder: "PDFs".to_string(),
+                        lock_hash: None,
+                        flashcards: Vec::new(),
                         active_section_id: sec.id.clone(),
                         sections: vec![sec],
                         created_at: now,
@@ -404,7 +551,8 @@ impl OmninotesApp {
                     };
                     let nb_id = nb.id.clone();
                     self.workspace.notebooks.push(nb);
-                    self.workspace.active_notebook_id = nb_id;
+                    self.workspace.active_notebook_id = nb_id.clone();
+                    self.ensure_tab_open(&nb_id);
                     self.screen = AppScreen::Editor;
                     self.mark_dirty();
                     self.set_toast("Opened PDF as new notebook");
@@ -419,18 +567,26 @@ impl OmninotesApp {
             .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
             .pick_file()
         {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() > MAX_IMAGE_BYTES as u64 {
+                    self.set_toast("Image exceeds 15 MB safety limit");
+                    return;
+                }
+            }
             match std::fs::read(&path) {
                 Ok(bytes) => {
-                    let (w, h) = image::load_from_memory(&bytes)
-                        .map(|img| (img.width() as f32, img.height() as f32))
-                        .unwrap_or((320.0, 240.0));
+                    let Ok(img) = image::load_from_memory(&bytes) else {
+                        self.set_toast("Unsupported or corrupted image file");
+                        return;
+                    };
+                    let (w, h) = (img.width() as f32, img.height() as f32);
                     let scale = (360.0 / w.max(1.0)).min(1.0);
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    let name = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("image")
-                        .to_string();
+                    let name = sanitize_filename(
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("image"),
+                    );
 
                     let before = PageContentState::capture(self.active_page());
                     let page = self.active_page_mut();
@@ -456,9 +612,72 @@ impl OmninotesApp {
         }
     }
 
+    fn add_sticker_to_page(&mut self, kind: StickerKind) {
+        let before = PageContentState::capture(self.active_page());
+        let page = self.active_page_mut();
+        let (w, h) = kind.default_size();
+        let offset = (page.stickers.len() as f32 % 5.0) * 26.0;
+        let default_text = match kind {
+            StickerKind::StickyNoteYellow
+            | StickerKind::StickyNoteBlue
+            | StickerKind::StickyNotePink
+            | StickerKind::StickyNoteMint => "Sticky note...".to_string(),
+            StickerKind::CheckBox => "Action item".to_string(),
+            StickerKind::CalloutArrow => "Key insight ->".to_string(),
+            _ => String::new(),
+        };
+        page.stickers.push(StickerElement {
+            id: Uuid::new_v4().to_string(),
+            layer_id: page.active_layer_id.clone(),
+            x: 110.0 + offset,
+            y: 130.0 + offset,
+            width: w,
+            height: h,
+            kind,
+            text: default_text,
+            checked: false,
+        });
+        page.touch();
+        let pid = page.id.clone();
+        self.history.push(&pid, before);
+        self.mark_dirty();
+        self.set_toast(format!("Added {}", kind.label()));
+    }
+
+    fn stamp_custom_element(&mut self, element_id: &str) {
+        let Some(el) = self
+            .workspace
+            .custom_elements
+            .iter()
+            .find(|e| e.id == element_id)
+            .cloned()
+        else {
+            return;
+        };
+        let before = PageContentState::capture(self.active_page());
+        let page = self.active_page_mut();
+        let layer_id = page.active_layer_id.clone();
+        for mut s in el.strokes {
+            s.id = Uuid::new_v4().to_string();
+            s.layer_id = layer_id.clone();
+            s.created_at = now_ms();
+            for p in &mut s.points {
+                p.x += 120.0;
+                p.y += 140.0;
+            }
+            page.strokes.push(s);
+        }
+        page.touch();
+        let pid = page.id.clone();
+        self.history.push(&pid, before);
+        self.mark_dirty();
+        self.set_toast(format!("Stamped element '{}'", el.name));
+    }
+
     fn trigger_ai_request(&mut self, mode: Option<AiMode>, custom_prompt: Option<String>) {
         let page = self.active_page().clone();
         let host = self.workspace.settings.ollama_host.clone();
+        let allow_remote = self.workspace.settings.allow_remote_ollama;
 
         let page_context = format!(
             "Page Title: {}\nTemplate: {}\nTyped Notes: {}\nCode Snippets: {}\nPDF Text: {}",
@@ -519,13 +738,14 @@ impl OmninotesApp {
         self.ai_state.status_message = format!("Running {model}...");
         self.ai_state.messages.push(ChatMessage {
             is_user: true,
-            content: user_label.clone(),
+            content: user_label,
             model: None,
-            timestamp: chrono::Utc::now().timestamp_millis(),
+            timestamp: now_ms(),
         });
 
         self.ollama.generate(
             &host,
+            allow_remote,
             &model,
             prompt,
             image_b64,
@@ -536,7 +756,7 @@ impl OmninotesApp {
     fn export_pdf_dialog(&mut self) {
         let nb = self.active_nb().clone();
         let pages = nb.active_section().pages.clone();
-        let default_name = format!("{}.pdf", nb.title.replace(' ', "_"));
+        let default_name = format!("{}.pdf", sanitize_filename(&nb.title));
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name(&default_name)
             .add_filter("PDF", &["pdf"])
@@ -554,7 +774,7 @@ impl OmninotesApp {
 
     fn export_svg_dialog(&mut self) {
         let page = self.active_page().clone();
-        let default_name = format!("{}.svg", page.title.replace(' ', "_"));
+        let default_name = format!("{}.svg", sanitize_filename(&page.title));
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name(&default_name)
             .add_filter("SVG", &["svg"])
@@ -570,7 +790,7 @@ impl OmninotesApp {
 
     fn export_png_dialog(&mut self) {
         let page = self.active_page().clone();
-        let default_name = format!("{}.png", page.title.replace(' ', "_"));
+        let default_name = format!("{}.png", sanitize_filename(&page.title));
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name(&default_name)
             .add_filter("PNG", &["png"])
@@ -589,7 +809,7 @@ impl OmninotesApp {
     fn export_markdown_dialog(&mut self) {
         let nb_title = self.active_nb().title.clone();
         let page = self.active_page().clone();
-        let default_name = format!("{}.md", page.title.replace(' ', "_"));
+        let default_name = format!("{}.md", sanitize_filename(&page.title));
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name(&default_name)
             .add_filter("Markdown", &["md"])
@@ -612,13 +832,34 @@ impl OmninotesApp {
             "toggle_ai" => {
                 self.show_ai_panel = !self.show_ai_panel;
                 if self.show_ai_panel && self.ai_state.ollama_connected.is_none() {
-                    self.ollama.check_models(&self.workspace.settings.ollama_host);
+                    self.ollama.check_models(
+                        &self.workspace.settings.ollama_host,
+                        self.workspace.settings.allow_remote_ollama,
+                    );
                 }
             }
-            "toggle_mcp" => self.mcp_modal.is_open = !self.mcp_modal.is_open,
+            "toggle_mcp" => {
+                let next = !self.mcp_modal.is_open;
+                self.close_major_modals();
+                self.mcp_modal.is_open = next;
+            }
+            "toggle_flashcards" => {
+                let next = !self.flashcards_state.is_open;
+                self.close_major_modals();
+                self.flashcards_state.is_open = next;
+            }
+            "toggle_ruler" => self.canvas_state.ruler_enabled = !self.canvas_state.ruler_enabled,
+            "toggle_zoom_box" => {
+                self.canvas_state.zoom_window_open = !self.canvas_state.zoom_window_open;
+            }
+            "toggle_read_only" => self.read_only_mode = !self.read_only_mode,
             "toggle_layers" => self.show_layers = !self.show_layers,
             "toggle_timelapse" => self.timelapse_state.is_open = !self.timelapse_state.is_open,
-            "toggle_history" => self.show_history_modal = !self.show_history_modal,
+            "toggle_history" => {
+                let next = !self.show_history_modal;
+                self.close_major_modals();
+                self.show_history_modal = next;
+            }
             "toggle_focus" => self.is_focus_mode = !self.is_focus_mode,
             "toggle_theme" => {
                 self.workspace.settings.ui_theme = match self.workspace.settings.ui_theme {
@@ -640,6 +881,8 @@ impl OmninotesApp {
                 page.text_blocks.clear();
                 page.code_blocks.clear();
                 page.images.clear();
+                page.tape_strips.clear();
+                page.stickers.clear();
                 page.touch();
                 let pid = page.id.clone();
                 self.history.push(&pid, before);
@@ -648,6 +891,137 @@ impl OmninotesApp {
                 self.set_toast("Cleared active page");
             }
             _ => {}
+        }
+    }
+
+    fn show_lock_modal(&mut self, ctx: &egui::Context) {
+        if !self.lock_modal.is_open {
+            return;
+        }
+        let mut open = true;
+        let title = match self.lock_modal.purpose {
+            LockPromptPurpose::UnlockToOpen => {
+                format!("Unlock '{}'", self.lock_modal.notebook_title)
+            }
+            LockPromptPurpose::SetPassword => {
+                format!("Lock '{}'", self.lock_modal.notebook_title)
+            }
+            LockPromptPurpose::RemovePassword => {
+                format!("Remove Lock — '{}'", self.lock_modal.notebook_title)
+            }
+        };
+
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(320.0);
+                ui.label("Password:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.lock_modal.password_buf)
+                        .password(true)
+                        .desired_width(f32::INFINITY),
+                );
+                if self.lock_modal.purpose == LockPromptPurpose::SetPassword {
+                    ui.add_space(6.0);
+                    ui.label("Confirm Password:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.lock_modal.confirm_buf)
+                            .password(true)
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+                if let Some(ref err) = self.lock_modal.error_msg {
+                    ui.colored_label(Color32::from_rgb(239, 68, 68), err);
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Confirm").color(Color32::WHITE))
+                                .fill(ACCENT),
+                        )
+                        .clicked()
+                    {
+                        let nb_id = self.lock_modal.notebook_id.clone();
+                        match self.lock_modal.purpose {
+                            LockPromptPurpose::UnlockToOpen => {
+                                let valid = self
+                                    .workspace
+                                    .notebooks
+                                    .iter()
+                                    .find(|n| n.id == nb_id)
+                                    .and_then(|n| n.lock_hash.as_deref())
+                                    .is_some_and(|h| {
+                                        verify_password(&self.lock_modal.password_buf, h)
+                                    });
+                                if valid {
+                                    self.unlocked_notebook_ids.insert(nb_id.clone());
+                                    self.lock_modal.is_open = false;
+                                    self.try_open_notebook(nb_id, None);
+                                } else {
+                                    self.lock_modal.error_msg =
+                                        Some("Incorrect password".to_string());
+                                }
+                            }
+                            LockPromptPurpose::SetPassword => {
+                                if self.lock_modal.password_buf.len() < 4 {
+                                    self.lock_modal.error_msg =
+                                        Some("Use at least 4 characters".to_string());
+                                } else if self.lock_modal.password_buf != self.lock_modal.confirm_buf
+                                {
+                                    self.lock_modal.error_msg =
+                                        Some("Passwords do not match".to_string());
+                                } else {
+                                    let hash = hash_password(&self.lock_modal.password_buf);
+                                    if let Some(nb) =
+                                        self.workspace.notebooks.iter_mut().find(|n| n.id == nb_id)
+                                    {
+                                        nb.lock_hash = Some(hash);
+                                        nb.updated_at = now_ms();
+                                    }
+                                    self.unlocked_notebook_ids.insert(nb_id);
+                                    self.lock_modal.is_open = false;
+                                    self.mark_dirty();
+                                    self.set_toast("Notebook protected with password");
+                                }
+                            }
+                            LockPromptPurpose::RemovePassword => {
+                                let valid = self
+                                    .workspace
+                                    .notebooks
+                                    .iter()
+                                    .find(|n| n.id == nb_id)
+                                    .and_then(|n| n.lock_hash.as_deref())
+                                    .is_some_and(|h| {
+                                        verify_password(&self.lock_modal.password_buf, h)
+                                    });
+                                if valid {
+                                    if let Some(nb) =
+                                        self.workspace.notebooks.iter_mut().find(|n| n.id == nb_id)
+                                    {
+                                        nb.lock_hash = None;
+                                        nb.updated_at = now_ms();
+                                    }
+                                    self.lock_modal.is_open = false;
+                                    self.mark_dirty();
+                                    self.set_toast("Removed notebook password lock");
+                                } else {
+                                    self.lock_modal.error_msg =
+                                        Some("Incorrect password".to_string());
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.lock_modal.is_open = false;
+                    }
+                });
+            });
+        if !open {
+            self.lock_modal.is_open = false;
         }
     }
 }
@@ -662,7 +1036,6 @@ impl eframe::App for OmninotesApp {
         self.poll_background_workers();
         self.handle_global_shortcuts(ctx);
 
-        // Debounced atomic auto-save (500ms after last edit)
         if self.dirty && self.last_mutation.elapsed() >= Duration::from_millis(500) {
             if let Err(e) = save_workspace(&self.workspace) {
                 self.set_toast(format!("Auto-save error: {e}"));
@@ -675,44 +1048,37 @@ impl eframe::App for OmninotesApp {
                 let act = show_library_view(
                     ctx,
                     &self.workspace.notebooks,
+                    &self.unlocked_notebook_ids,
                     self.workspace.settings.ui_theme,
                     &mut self.library_state,
                 );
                 match act {
                     LibraryAction::None => {}
-                    LibraryAction::OpenNotebook(id) => {
-                        self.workspace.active_notebook_id = id;
-                        self.screen = AppScreen::Editor;
-                        self.sync_default_ink_for_page();
-                    }
+                    LibraryAction::OpenNotebook(id) => self.try_open_notebook(id, None),
                     LibraryAction::OpenNotebookPage(nb_id, sec_id, page_idx) => {
-                        self.workspace.active_notebook_id = nb_id;
-                        let nb = self.active_nb_mut();
-                        nb.active_section_id = sec_id;
-                        let sec = nb.active_section_mut();
-                        sec.active_page_index = page_idx.min(sec.pages.len().saturating_sub(1));
-                        self.screen = AppScreen::Editor;
-                        self.sync_default_ink_for_page();
+                        self.try_open_notebook(nb_id, Some((sec_id, page_idx)));
                     }
                     LibraryAction::CreateNotebook {
                         title,
+                        folder,
                         color,
                         pattern,
                         theme,
                     } => {
-                        let nb = Notebook::new(title, color, pattern, theme);
+                        let mut nb = Notebook::new(title, color, pattern, theme);
+                        nb.folder = folder;
                         let id = nb.id.clone();
                         self.workspace.notebooks.push(nb);
-                        self.workspace.active_notebook_id = id;
-                        self.screen = AppScreen::Editor;
-                        self.sync_default_ink_for_page();
+                        self.try_open_notebook(id, None);
                         self.mark_dirty();
                     }
                     LibraryAction::RenameNotebook(id, new_name) => {
                         if !new_name.is_empty() {
-                            if let Some(nb) = self.workspace.notebooks.iter_mut().find(|n| n.id == id) {
+                            if let Some(nb) =
+                                self.workspace.notebooks.iter_mut().find(|n| n.id == id)
+                            {
                                 nb.title = new_name;
-                                nb.updated_at = chrono::Utc::now().timestamp_millis();
+                                nb.updated_at = now_ms();
                                 self.mark_dirty();
                             }
                         }
@@ -722,6 +1088,32 @@ impl eframe::App for OmninotesApp {
                             self.workspace.notebooks.retain(|n| n.id != id);
                             self.workspace.ensure_valid();
                             self.mark_dirty();
+                        }
+                    }
+                    LibraryAction::PromptLockNotebook(id) => {
+                        if let Some(nb) = self.workspace.notebooks.iter().find(|n| n.id == id) {
+                            self.lock_modal = LockModalState {
+                                is_open: true,
+                                notebook_id: nb.id.clone(),
+                                notebook_title: nb.title.clone(),
+                                purpose: LockPromptPurpose::SetPassword,
+                                password_buf: String::new(),
+                                confirm_buf: String::new(),
+                                error_msg: None,
+                            };
+                        }
+                    }
+                    LibraryAction::RemoveNotebookLock(id) => {
+                        if let Some(nb) = self.workspace.notebooks.iter().find(|n| n.id == id) {
+                            self.lock_modal = LockModalState {
+                                is_open: true,
+                                notebook_id: nb.id.clone(),
+                                notebook_title: nb.title.clone(),
+                                purpose: LockPromptPurpose::RemovePassword,
+                                password_buf: String::new(),
+                                confirm_buf: String::new(),
+                                error_msg: None,
+                            };
                         }
                     }
                     LibraryAction::ImportPdfAsNotebook => self.import_pdf_as_new_notebook(),
@@ -743,13 +1135,20 @@ impl eframe::App for OmninotesApp {
                             .add_filter("JSON", &["json"])
                             .pick_file()
                         {
+                            if let Ok(meta) = std::fs::metadata(&path) {
+                                if meta.len() > MAX_BACKUP_BYTES as u64 {
+                                    self.set_toast("Backup file exceeds 50 MB safety cap");
+                                    return;
+                                }
+                            }
                             if let Ok(bytes) = std::fs::read(&path) {
                                 if let Ok(mut ws) = serde_json::from_slice::<WorkspaceData>(&bytes) {
-                                    ws.ensure_valid();
+                                    ws.sanitize_after_import();
                                     self.workspace = ws;
+                                    self.unlocked_notebook_ids.clear();
                                     self.canvas_state.invalidate_stroke_cache();
                                     self.mark_dirty();
-                                    self.set_toast("Workspace restored from backup");
+                                    self.set_toast("Workspace restored safely from backup");
                                 } else {
                                     self.set_toast("Invalid backup JSON");
                                 }
@@ -771,23 +1170,41 @@ impl eframe::App for OmninotesApp {
                     let can_undo = self.history.can_undo(&page_id);
                     let can_redo = self.history.can_redo(&page_id);
                     let auto_snap = self.workspace.settings.auto_snap_shapes;
+                    let scribble_erase = self.workspace.settings.scribble_to_erase;
                     let view_mode = self.workspace.settings.view_mode;
 
                     let mut page_clone = self.active_page().clone();
+                    let mut quick_colors = self.workspace.settings.quick_colors;
+                    let quick_sizes = self.workspace.settings.quick_sizes;
                     let tb_act = show_studio_toolbar(
                         ctx,
+                        &self.workspace.notebooks,
+                        &self.workspace.open_notebook_tabs,
+                        &self.workspace.active_notebook_id,
                         &mut page_clone,
                         &mut self.style,
                         self.shape_kind,
+                        self.canvas_state.laser_trail_mode,
+                        &mut quick_colors,
+                        &quick_sizes,
+                        &self.workspace.custom_elements,
                         can_undo,
                         can_redo,
                         auto_snap,
+                        scribble_erase,
+                        self.read_only_mode,
+                        self.canvas_state.ruler_enabled,
+                        self.canvas_state.zoom_window_open,
                         view_mode,
                         self.show_sidebar,
                         self.show_pages_panel,
                         self.show_layers,
                         self.show_ai_panel,
                     );
+                    if quick_colors != self.workspace.settings.quick_colors {
+                        self.workspace.settings.quick_colors = quick_colors;
+                        self.mark_dirty();
+                    }
                     if page_clone.title != self.active_page().title {
                         *self.active_page_mut() = page_clone;
                         self.mark_dirty();
@@ -796,6 +1213,18 @@ impl eframe::App for OmninotesApp {
                     match tb_act {
                         ToolbarAction::None => {}
                         ToolbarAction::GoLibrary => self.screen = AppScreen::Library,
+                        ToolbarAction::SwitchTab(id) => self.try_open_notebook(id, None),
+                        ToolbarAction::CloseTab(id) => {
+                            if self.workspace.open_notebook_tabs.len() > 1 {
+                                self.workspace.open_notebook_tabs.retain(|t| t != &id);
+                                if self.workspace.active_notebook_id == id {
+                                    let next = self.workspace.open_notebook_tabs[0].clone();
+                                    self.workspace.active_notebook_id = next;
+                                    self.sync_default_ink_for_page();
+                                }
+                                self.mark_dirty();
+                            }
+                        }
                         ToolbarAction::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
                         ToolbarAction::TogglePagesPanel => {
                             self.show_pages_panel = !self.show_pages_panel;
@@ -805,6 +1234,27 @@ impl eframe::App for OmninotesApp {
                         ToolbarAction::Redo => self.do_redo(),
                         ToolbarAction::SelectTool(pen) => self.select_tool(pen),
                         ToolbarAction::SelectShapeKind(kind) => self.shape_kind = kind,
+                        ToolbarAction::ToggleLaserTrail => {
+                            self.canvas_state.laser_trail_mode =
+                                !self.canvas_state.laser_trail_mode;
+                        }
+                        ToolbarAction::ToggleTapeAll(reveal) => {
+                            let before = PageContentState::capture(self.active_page());
+                            let page = self.active_page_mut();
+                            for t in &mut page.tape_strips {
+                                t.revealed = reveal;
+                            }
+                            page.touch();
+                            let pid = page.id.clone();
+                            self.history.push(&pid, before);
+                            self.mark_dirty();
+                        }
+                        ToolbarAction::AddSticker(kind) => self.add_sticker_to_page(kind),
+                        ToolbarAction::StampCustomElement(id) => self.stamp_custom_element(&id),
+                        ToolbarAction::DeleteCustomElement(id) => {
+                            self.workspace.custom_elements.retain(|e| e.id != id);
+                            self.mark_dirty();
+                        }
                         ToolbarAction::InsertImage => self.insert_image_onto_page(),
                         ToolbarAction::ImportPdf => self.import_pdf_into_current_notebook(),
                         ToolbarAction::ToggleAutoSnap => {
@@ -812,11 +1262,27 @@ impl eframe::App for OmninotesApp {
                                 !self.workspace.settings.auto_snap_shapes;
                             self.mark_dirty();
                         }
+                        ToolbarAction::ToggleScribbleErase => {
+                            self.workspace.settings.scribble_to_erase =
+                                !self.workspace.settings.scribble_to_erase;
+                            self.mark_dirty();
+                        }
+                        ToolbarAction::ToggleReadOnly => {
+                            self.read_only_mode = !self.read_only_mode;
+                        }
+                        ToolbarAction::ToggleRuler => {
+                            self.canvas_state.ruler_enabled = !self.canvas_state.ruler_enabled;
+                        }
+                        ToolbarAction::ToggleZoomWindow => {
+                            self.canvas_state.zoom_window_open =
+                                !self.canvas_state.zoom_window_open;
+                        }
                         ToolbarAction::ToggleViewMode => {
-                            self.workspace.settings.view_mode = match self.workspace.settings.view_mode {
-                                ViewMode::Classic => ViewMode::Infinite,
-                                ViewMode::Infinite => ViewMode::Classic,
-                            };
+                            self.workspace.settings.view_mode =
+                                match self.workspace.settings.view_mode {
+                                    ViewMode::Classic => ViewMode::Infinite,
+                                    ViewMode::Infinite => ViewMode::Classic,
+                                };
                             self.canvas_state.reset_view();
                             self.mark_dirty();
                         }
@@ -833,6 +1299,11 @@ impl eframe::App for OmninotesApp {
                             self.sync_default_ink_for_page();
                             self.mark_dirty();
                         }
+                        ToolbarAction::ToggleFlashcards => {
+                            let next = !self.flashcards_state.is_open;
+                            self.close_major_modals();
+                            self.flashcards_state.is_open = next;
+                        }
                         ToolbarAction::ToggleLayers => self.show_layers = !self.show_layers,
                         ToolbarAction::ToggleTimeLapse => {
                             self.timelapse_state.is_open = !self.timelapse_state.is_open;
@@ -845,17 +1316,26 @@ impl eframe::App for OmninotesApp {
                             }
                         }
                         ToolbarAction::ToggleHistory => {
-                            self.show_history_modal = !self.show_history_modal;
+                            let next = !self.show_history_modal;
+                            self.close_major_modals();
+                            self.show_history_modal = next;
                         }
                         ToolbarAction::ExportPdf => self.export_pdf_dialog(),
                         ToolbarAction::ExportSvg => self.export_svg_dialog(),
                         ToolbarAction::ExportPng => self.export_png_dialog(),
                         ToolbarAction::ExportMarkdown => self.export_markdown_dialog(),
-                        ToolbarAction::ToggleMcp => self.mcp_modal.is_open = !self.mcp_modal.is_open,
+                        ToolbarAction::ToggleMcp => {
+                            let next = !self.mcp_modal.is_open;
+                            self.close_major_modals();
+                            self.mcp_modal.is_open = next;
+                        }
                         ToolbarAction::ToggleAiSplit => {
                             self.show_ai_panel = !self.show_ai_panel;
                             if self.show_ai_panel && self.ai_state.ollama_connected.is_none() {
-                                self.ollama.check_models(&self.workspace.settings.ollama_host);
+                                self.ollama.check_models(
+                                    &self.workspace.settings.ollama_host,
+                                    self.workspace.settings.allow_remote_ollama,
+                                );
                             }
                         }
                         ToolbarAction::OpenCommandPalette => {
@@ -877,10 +1357,7 @@ impl eframe::App for OmninotesApp {
                         );
                         match sb_act {
                             SidebarAction::None => {}
-                            SidebarAction::SelectNotebook(id) => {
-                                self.workspace.active_notebook_id = id;
-                                self.sync_default_ink_for_page();
-                            }
+                            SidebarAction::SelectNotebook(id) => self.try_open_notebook(id, None),
                             SidebarAction::SelectSection(sec_id) => {
                                 self.active_nb_mut().active_section_id = sec_id;
                                 self.sync_default_ink_for_page();
@@ -888,7 +1365,11 @@ impl eframe::App for OmninotesApp {
                             SidebarAction::AddSection(name) => {
                                 let new_sec = Section::new(
                                     name,
-                                    Page::new("Untitled Note", PaperPattern::Ruled, PaperTheme::White),
+                                    Page::new(
+                                        "Untitled Note",
+                                        PaperPattern::Ruled,
+                                        PaperTheme::White,
+                                    ),
                                 );
                                 let id = new_sec.id.clone();
                                 let nb = self.active_nb_mut();
@@ -915,7 +1396,7 @@ impl eframe::App for OmninotesApp {
                         }
                     }
 
-                    // GoodNotes-style Pages Thumbnail Drawer
+                    // GoodNotes-style Pages Thumbnail & Outline Drawer
                     if self.show_pages_panel {
                         let (pages_snapshot, active_idx) = {
                             let sec = self.active_nb().active_section();
@@ -991,6 +1472,20 @@ impl eframe::App for OmninotesApp {
                                     self.mark_dirty();
                                 }
                             }
+                            PagesPanelAction::AddTagToActive(tag) => {
+                                let page = self.active_page_mut();
+                                if !page.tags.iter().any(|t| t == &tag) {
+                                    page.tags.push(tag);
+                                    page.touch();
+                                    self.mark_dirty();
+                                }
+                            }
+                            PagesPanelAction::RemoveTagFromActive(tag) => {
+                                let page = self.active_page_mut();
+                                page.tags.retain(|t| t != &tag);
+                                page.touch();
+                                self.mark_dirty();
+                            }
                             PagesPanelAction::OpenAddPageModal => self.open_add_page_modal(),
                             PagesPanelAction::ImportPdf => self.import_pdf_into_current_notebook(),
                         }
@@ -1000,9 +1495,20 @@ impl eframe::App for OmninotesApp {
                     if self.show_ai_panel {
                         let mut page_clone = self.active_page().clone();
                         let mut host = self.workspace.settings.ollama_host.clone();
-                        let ai_act = show_ai_panel(ctx, &mut page_clone, &mut host, &mut self.ai_state);
+                        let mut allow_remote = self.workspace.settings.allow_remote_ollama;
+                        let ai_act = show_ai_panel(
+                            ctx,
+                            &mut page_clone,
+                            &mut host,
+                            &mut allow_remote,
+                            &mut self.ai_state,
+                        );
                         if host != self.workspace.settings.ollama_host {
                             self.workspace.settings.ollama_host = host;
+                            self.mark_dirty();
+                        }
+                        if allow_remote != self.workspace.settings.allow_remote_ollama {
+                            self.workspace.settings.allow_remote_ollama = allow_remote;
                             self.mark_dirty();
                         }
                         if page_clone.ai_transcription != self.active_page().ai_transcription {
@@ -1012,7 +1518,10 @@ impl eframe::App for OmninotesApp {
                         match ai_act {
                             AiPanelAction::None => {}
                             AiPanelAction::CheckOllama => {
-                                self.ollama.check_models(&self.workspace.settings.ollama_host);
+                                self.ollama.check_models(
+                                    &self.workspace.settings.ollama_host,
+                                    self.workspace.settings.allow_remote_ollama,
+                                );
                             }
                             AiPanelAction::RunMode(mode) => {
                                 self.trigger_ai_request(Some(mode), None);
@@ -1042,7 +1551,23 @@ impl eframe::App for OmninotesApp {
                                 self.mark_dirty();
                                 self.set_toast("Stamped AI output onto canvas");
                             }
-                            AiPanelAction::OpenMcpHub => self.mcp_modal.is_open = true,
+                            AiPanelAction::ImportFlashcardsFromText(text) => {
+                                let cards = parse_flashcards_from_ai_text(&text);
+                                if cards.is_empty() {
+                                    self.set_toast("No Q:/A: pairs found to import");
+                                } else {
+                                    let count = cards.len();
+                                    self.active_nb_mut().flashcards.extend(cards);
+                                    self.close_major_modals();
+                                    self.flashcards_state.is_open = true;
+                                    self.mark_dirty();
+                                    self.set_toast(format!("Added {count} flashcards to deck"));
+                                }
+                            }
+                            AiPanelAction::OpenMcpHub => {
+                                self.close_major_modals();
+                                self.mcp_modal.is_open = true;
+                            }
                             AiPanelAction::Close => self.show_ai_panel = false,
                         }
                     }
@@ -1066,10 +1591,11 @@ impl eframe::App for OmninotesApp {
 
                             ui.horizontal(|ui| {
                                 if ui
-                                    .add_enabled(active_idx > 0, egui::Button::new("‹ Prev"))
+                                    .add_enabled(active_idx > 0, egui::Button::new("< Prev"))
                                     .clicked()
                                 {
-                                    self.active_nb_mut().active_section_mut().active_page_index -= 1;
+                                    self.active_nb_mut().active_section_mut().active_page_index -=
+                                        1;
                                     self.sync_default_ink_for_page();
                                 }
                                 ui.label(
@@ -1084,11 +1610,12 @@ impl eframe::App for OmninotesApp {
                                 if ui
                                     .add_enabled(
                                         active_idx + 1 < sec.pages.len(),
-                                        egui::Button::new("Next ›"),
+                                        egui::Button::new("Next >"),
                                     )
                                     .clicked()
                                 {
-                                    self.active_nb_mut().active_section_mut().active_page_index += 1;
+                                    self.active_nb_mut().active_section_mut().active_page_index +=
+                                        1;
                                     self.sync_default_ink_for_page();
                                 }
 
@@ -1142,6 +1669,12 @@ impl eframe::App for OmninotesApp {
                 }
 
                 // Main Stylus Canvas
+                let modal_open = self.any_modal_open();
+                let scribble_erase = self.workspace.settings.scribble_to_erase;
+                let auto_snap = self.workspace.settings.auto_snap_shapes;
+                let view_mode = self.workspace.settings.view_mode;
+                let read_only = self.read_only_mode;
+
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::new()
@@ -1154,8 +1687,6 @@ impl eframe::App for OmninotesApp {
                         } else {
                             None
                         };
-                        let view_mode = self.workspace.settings.view_mode;
-                        let auto_snap = self.workspace.settings.auto_snap_shapes;
 
                         let mut page_clone = self.active_page().clone();
                         let ev = show_stylus_canvas(
@@ -1166,6 +1697,9 @@ impl eframe::App for OmninotesApp {
                             self.shape_kind,
                             view_mode,
                             auto_snap,
+                            scribble_erase,
+                            read_only,
+                            modal_open,
                             tl_progress,
                             &mut self.history,
                             &mut self.canvas_state,
@@ -1174,15 +1708,26 @@ impl eframe::App for OmninotesApp {
                         match ev {
                             CanvasEvent::None => {}
                             CanvasEvent::Mutated => {
-                                self.active_nb_mut().updated_at =
-                                    chrono::Utc::now().timestamp_millis();
+                                self.active_nb_mut().updated_at = now_ms();
                                 self.mark_dirty();
                             }
                             CanvasEvent::Toast(msg) => {
-                                self.active_nb_mut().updated_at =
-                                    chrono::Utc::now().timestamp_millis();
+                                self.active_nb_mut().updated_at = now_ms();
                                 self.mark_dirty();
                                 self.set_toast(msg);
+                            }
+                            CanvasEvent::SaveCustomElement(strokes) => {
+                                let name = format!(
+                                    "Element #{}",
+                                    self.workspace.custom_elements.len() + 1
+                                );
+                                self.workspace.custom_elements.push(CustomElement {
+                                    id: Uuid::new_v4().to_string(),
+                                    name: name.clone(),
+                                    strokes,
+                                });
+                                self.mark_dirty();
+                                self.set_toast(format!("Saved '{name}' to Elements"));
                             }
                         }
 
@@ -1210,6 +1755,12 @@ impl eframe::App for OmninotesApp {
             let stroke_count = self.active_page().strokes.len();
             show_timelapse_window(ctx, stroke_count, &mut self.timelapse_state);
 
+            let mut nb_clone = self.active_nb().clone();
+            if show_flashcards_modal(ctx, &mut nb_clone, &mut self.flashcards_state) {
+                *self.active_nb_mut() = nb_clone;
+                self.mark_dirty();
+            }
+
             let page_snapshot = self.active_page().clone();
             let hist_act = show_history_modal(
                 ctx,
@@ -1224,7 +1775,7 @@ impl eframe::App for OmninotesApp {
                     if let Ok(json) = serde_json::to_string(&page_ref) {
                         let snap = PageSnapshot {
                             id: Uuid::new_v4().to_string(),
-                            timestamp: chrono::Utc::now().timestamp_millis(),
+                            timestamp: now_ms(),
                             label,
                             stroke_count: page_ref.strokes.len(),
                             page_json: json,
@@ -1255,6 +1806,9 @@ impl eframe::App for OmninotesApp {
                 }
             }
         }
+
+        // Password Lock / Unlock Modal
+        self.show_lock_modal(ctx);
 
         // Add Page Modal
         match show_add_page_modal(ctx, &mut self.add_page_modal) {
@@ -1341,8 +1895,12 @@ impl eframe::App for OmninotesApp {
         // Command Palette
         const COMMANDS: &[CommandEntry] = &[
             CommandEntry { id: "add_page", label: "Add New Page with Template", category: "Page", shortcut: "Ctrl+Shift+N" },
-            CommandEntry { id: "toggle_pages", label: "Toggle Pages Thumbnail Drawer", category: "View", shortcut: "Ctrl+P" },
+            CommandEntry { id: "toggle_pages", label: "Toggle Pages Thumbnail & Outline Drawer", category: "View", shortcut: "Ctrl+P" },
             CommandEntry { id: "toggle_sidebar", label: "Toggle Notebooks & Sections", category: "View", shortcut: "Ctrl+B" },
+            CommandEntry { id: "toggle_flashcards", label: "Open Study Flashcards Deck", category: "Study", shortcut: "" },
+            CommandEntry { id: "toggle_ruler", label: "Toggle Precision Straightedge Ruler", category: "Tools", shortcut: "" },
+            CommandEntry { id: "toggle_zoom_box", label: "Toggle Precision Zoom Writing Box", category: "Tools", shortcut: "Ctrl+Shift+M" },
+            CommandEntry { id: "toggle_read_only", label: "Toggle Read-Only Annotation Lock", category: "View", shortcut: "" },
             CommandEntry { id: "toggle_ai", label: "Toggle AI Second Brain (Ollama)", category: "AI", shortcut: "" },
             CommandEntry { id: "toggle_mcp", label: "Open Model Context Protocol Hub", category: "Tools", shortcut: "" },
             CommandEntry { id: "toggle_layers", label: "Toggle Canvas Layers", category: "Canvas", shortcut: "" },
@@ -1363,20 +1921,25 @@ impl eframe::App for OmninotesApp {
             self.execute_command(cmd_id);
         }
 
-        // Toast Notification Pill
+        // Toast Notification Pill (bottom-center above navigator bar, single-line)
         if let Some((msg, since)) = &self.toast {
             if since.elapsed() < Duration::from_secs(3) {
                 let text = msg.clone();
                 egui::Area::new(egui::Id::new("omninotes_toast"))
-                    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -44.0))
                     .show(ctx, |ui| {
                         egui::Frame::new()
                             .fill(Color32::from_rgb(20, 24, 38))
                             .stroke(Stroke::new(1.0_f32, ACCENT))
                             .corner_radius(CornerRadius::same(18))
-                            .inner_margin(Margin::symmetric(14, 6))
+                            .inner_margin(Margin::symmetric(16, 7))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(text).color(Color32::WHITE).size(12.5));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(text).color(Color32::WHITE).size(12.5),
+                                    )
+                                    .extend(),
+                                );
                             });
                     });
             } else {
