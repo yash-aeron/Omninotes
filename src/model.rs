@@ -134,7 +134,7 @@ impl Default for StrokeStyle {
     fn default() -> Self {
         Self {
             pen_type: PenType::Fountain,
-            color: [30, 41, 59, 255],
+            color: [24, 32, 48, 255],
             size: 3.5,
             opacity: 1.0,
         }

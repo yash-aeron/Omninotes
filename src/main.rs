@@ -23,7 +23,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Omninotes — Pure Rust Stylus & AI Notes Studio")
         .with_inner_size([1240.0, 740.0])
-        .with_min_inner_size([1024.0, 620.0])
+        .with_min_inner_size([640.0, 480.0])
         .with_position([40.0, 24.0]);
 
     if let Some(icon) = load_app_icon() {

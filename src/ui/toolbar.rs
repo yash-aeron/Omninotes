@@ -21,6 +21,7 @@ pub struct ToolbarUiState {
     pub show_more_popover: bool,
     pub pill_x_spring: Spring,
     pub last_tool_slot: usize,
+    pub last_ink_pen: PenType,
     pub last_sub_width: f32,
 }
 
@@ -36,6 +37,7 @@ impl Default for ToolbarUiState {
             show_more_popover: false,
             pill_x_spring: Spring::snappy(1.0),
             last_tool_slot: 1,
+            last_ink_pen: PenType::Fountain,
             last_sub_width: 560.0,
         }
     }
@@ -422,6 +424,27 @@ fn tool_menu_row(
     resp
 }
 
+/// Resolve which pen the Pen slot selects when clicked.
+///
+/// Slot 1 keeps the active ink tool if one is already active, and otherwise
+/// restores the last ink pen the user had selected instead of hardcoding Fountain.
+fn pen_slot_choice(
+    slot_idx: usize,
+    clicked_pen: PenType,
+    current_pen: PenType,
+    last_ink_pen: PenType,
+) -> PenType {
+    if slot_idx == 1 {
+        if current_pen.is_ink_tool() {
+            current_pen
+        } else {
+            last_ink_pen
+        }
+    } else {
+        clicked_pen
+    }
+}
+
 /// Clutter-free Goodnotes-style editor header + illustrated icons + contextual sub-toolbars + visual Stickers & Color Wheel popovers.
 #[allow(clippy::too_many_arguments)]
 pub fn show_editor_header(
@@ -453,6 +476,10 @@ pub fn show_editor_header(
 ) -> (ToolbarAction, Vec<Rect>) {
     let mut action = ToolbarAction::None;
     let mut overlay_rects: Vec<Rect> = Vec::new();
+
+    if style.pen_type.is_ink_tool() {
+        state.last_ink_pen = style.pen_type;
+    }
 
     // Map active PenType cleanly to the 10-button primary center strip
     let active_slot = match style.pen_type {
@@ -767,11 +794,12 @@ pub fn show_editor_header(
                                         state.close_popover();
                                     }
                                 } else {
-                                    let chosen = if slot_idx == 1 && style.pen_type.is_ink_tool() {
-                                        style.pen_type
-                                    } else {
-                                        pen
-                                    };
+                                    let chosen = pen_slot_choice(
+                                        slot_idx,
+                                        pen,
+                                        style.pen_type,
+                                        state.last_ink_pen,
+                                    );
                                     action = ToolbarAction::SelectTool(chosen);
                                     state.show_sub_toolbar = true;
                                 }
@@ -1551,4 +1579,56 @@ pub fn show_floating_undo_redo_pill(
         });
 
     (act, area.response.rect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pen_slot_defaults_to_fountain() {
+        let state = ToolbarUiState::default();
+        assert_eq!(state.last_ink_pen, PenType::Fountain);
+    }
+
+    #[test]
+    fn pen_slot_restores_last_ink_pen_after_eraser() {
+        for pen in [
+            PenType::Ballpoint,
+            PenType::Fountain,
+            PenType::Calligraphy,
+            PenType::Brush,
+            PenType::Highlighter,
+        ] {
+            let state = ToolbarUiState {
+                last_ink_pen: pen,
+                ..Default::default()
+            };
+            let chosen = pen_slot_choice(1, PenType::Fountain, PenType::Eraser, state.last_ink_pen);
+            assert_eq!(chosen, pen);
+        }
+    }
+
+    #[test]
+    fn pen_slot_preserves_active_ink_pen() {
+        let chosen = pen_slot_choice(
+            1,
+            PenType::Fountain,
+            PenType::Highlighter,
+            PenType::Ballpoint,
+        );
+        assert_eq!(chosen, PenType::Highlighter);
+    }
+
+    #[test]
+    fn other_slots_use_their_clicked_pen() {
+        assert_eq!(
+            pen_slot_choice(2, PenType::Eraser, PenType::Highlighter, PenType::Brush),
+            PenType::Eraser
+        );
+        assert_eq!(
+            pen_slot_choice(6, PenType::Shape, PenType::Eraser, PenType::Brush),
+            PenType::Shape
+        );
+    }
 }

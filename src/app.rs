@@ -1612,6 +1612,13 @@ impl OmninotesApp {
 }
 
 impl eframe::App for OmninotesApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // Always clear with the opaque theme panel color. eframe's default
+        // clear color is semi-transparent, which can cause DWM/GL flicker
+        // artifacts while Windows animates or snaps the window during hover.
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.last_applied_theme != Some(self.workspace.settings.ui_theme) {
             apply_studio_theme(ctx, self.workspace.settings.ui_theme);
