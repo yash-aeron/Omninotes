@@ -306,6 +306,8 @@ impl OmninotesApp {
             sec.active_page_index = p_idx.min(sec.pages.len().saturating_sub(1));
         }
         self.screen = AppScreen::Editor;
+        self.canvas_state.pan = Vec2::ZERO;
+        self.canvas_state.invalidate_stroke_cache();
         self.sync_default_ink_for_page();
     }
 
@@ -472,6 +474,7 @@ impl OmninotesApp {
                                 sec.active_page_index = insert_at;
                                 self.active_nb_mut().updated_at = now_ms();
                                 self.canvas_state.invalidate_stroke_cache();
+                                self.sync_default_ink_for_page();
                                 self.mark_dirty();
                                 self.set_toast(format!("Imported {count} PDF page(s)"));
                             } else {
@@ -514,6 +517,7 @@ impl OmninotesApp {
                                 self.ensure_tab_open(&nb_id);
                                 self.screen = AppScreen::Editor;
                                 self.canvas_state.invalidate_stroke_cache();
+                                self.sync_default_ink_for_page();
                                 self.mark_dirty();
                                 self.set_toast(format!("Opened '{title}' ({count} pages)"));
                             }
@@ -1280,7 +1284,7 @@ impl OmninotesApp {
             }
             "toggle_read_only" => self.read_only_mode = !self.read_only_mode,
             "toggle_layers" => self.show_layers = !self.show_layers,
-            "toggle_timelapse" => self.timelapse_state.is_open = !self.timelapse_state.is_open,
+            "toggle_timelapse" => self.handle_toolbar_action(ToolbarAction::ToggleTimeLapse),
             "toggle_history" => {
                 let next = !self.show_history_modal;
                 self.close_major_modals();
@@ -1331,6 +1335,8 @@ impl OmninotesApp {
                     if self.workspace.active_notebook_id == id {
                         let next = self.workspace.open_notebook_tabs[0].clone();
                         self.workspace.active_notebook_id = next;
+                        self.canvas_state.pan = Vec2::ZERO;
+                        self.canvas_state.invalidate_stroke_cache();
                         self.sync_default_ink_for_page();
                     }
                     self.mark_dirty();
@@ -1783,6 +1789,8 @@ impl eframe::App for OmninotesApp {
                                     ws.sanitize_after_import();
                                     self.workspace = ws;
                                     self.unlocked_notebook_ids.clear();
+                                    self.history = PageHistory::default();
+                                    self.canvas_state.pan = Vec2::ZERO;
                                     self.canvas_state.invalidate_stroke_cache();
                                     self.mark_dirty();
                                     self.set_toast("Workspace restored safely from backup");
@@ -1862,6 +1870,8 @@ impl eframe::App for OmninotesApp {
                             SidebarAction::SelectNotebook(id) => self.try_open_notebook(id, None),
                             SidebarAction::SelectSection(sec_id) => {
                                 self.active_nb_mut().active_section_id = sec_id;
+                                self.canvas_state.pan = Vec2::ZERO;
+                                self.canvas_state.invalidate_stroke_cache();
                                 self.sync_default_ink_for_page();
                             }
                             SidebarAction::AddSection(name) => {
@@ -1877,13 +1887,33 @@ impl eframe::App for OmninotesApp {
                                 let nb = self.active_nb_mut();
                                 nb.sections.push(new_sec);
                                 nb.active_section_id = id;
+                                self.canvas_state.pan = Vec2::ZERO;
+                                self.canvas_state.invalidate_stroke_cache();
+                                self.sync_default_ink_for_page();
                                 self.mark_dirty();
                             }
                             SidebarAction::DeleteSection(sec_id) => {
-                                let nb = self.active_nb_mut();
-                                if nb.sections.len() > 1 {
-                                    nb.sections.retain(|s| s.id != sec_id);
-                                    nb.active_section_id = nb.sections[0].id.clone();
+                                let switched = {
+                                    let nb = self.active_nb_mut();
+                                    if nb.sections.len() > 1
+                                        && nb.sections.iter().any(|s| s.id == sec_id)
+                                    {
+                                        let was_active = nb.active_section_id == sec_id;
+                                        nb.sections.retain(|s| s.id != sec_id);
+                                        if was_active {
+                                            nb.active_section_id = nb.sections[0].id.clone();
+                                        }
+                                        Some(was_active)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(was_active) = switched {
+                                    if was_active {
+                                        self.canvas_state.pan = Vec2::ZERO;
+                                        self.canvas_state.invalidate_stroke_cache();
+                                        self.sync_default_ink_for_page();
+                                    }
                                     self.mark_dirty();
                                 }
                             }
@@ -1893,6 +1923,8 @@ impl eframe::App for OmninotesApp {
                                 let sec = nb.active_section_mut();
                                 sec.active_page_index =
                                     p_idx.min(sec.pages.len().saturating_sub(1));
+                                self.canvas_state.pan = Vec2::ZERO;
+                                self.canvas_state.invalidate_stroke_cache();
                                 self.sync_default_ink_for_page();
                             }
                         }
@@ -1920,6 +1952,7 @@ impl eframe::App for OmninotesApp {
                             PagesPanelAction::SelectPage(idx) => {
                                 self.active_nb_mut().active_section_mut().active_page_index = idx;
                                 self.canvas_state.pan = Vec2::ZERO;
+                                self.canvas_state.invalidate_stroke_cache();
                                 self.sync_default_ink_for_page();
                             }
                             PagesPanelAction::DuplicatePage(idx) => {
@@ -1931,6 +1964,8 @@ impl eframe::App for OmninotesApp {
                                     copy.touch();
                                     sec.pages.insert(idx + 1, copy);
                                     sec.active_page_index = idx + 1;
+                                    self.canvas_state.pan = Vec2::ZERO;
+                                    self.canvas_state.invalidate_stroke_cache();
                                     self.mark_dirty();
                                 }
                             }
@@ -1940,6 +1975,8 @@ impl eframe::App for OmninotesApp {
                                     sec.pages.swap(idx, idx - 1);
                                     if sec.active_page_index == idx {
                                         sec.active_page_index -= 1;
+                                    } else if sec.active_page_index == idx - 1 {
+                                        sec.active_page_index += 1;
                                     }
                                     self.mark_dirty();
                                 }
@@ -1950,6 +1987,8 @@ impl eframe::App for OmninotesApp {
                                     sec.pages.swap(idx, idx + 1);
                                     if sec.active_page_index == idx {
                                         sec.active_page_index += 1;
+                                    } else if sec.active_page_index == idx + 1 {
+                                        sec.active_page_index -= 1;
                                     }
                                     self.mark_dirty();
                                 }
@@ -1966,7 +2005,15 @@ impl eframe::App for OmninotesApp {
                                 let removed_id = {
                                     let sec = self.active_nb_mut().active_section_mut();
                                     if sec.pages.len() > 1 && idx < sec.pages.len() {
+                                        if idx < sec.active_page_index {
+                                            sec.active_page_index -= 1;
+                                        }
                                         let removed = sec.pages.remove(idx);
+                                        sec.page_groups.retain(|g| {
+                                            sec.pages
+                                                .iter()
+                                                .any(|p| p.group_id.as_deref() == Some(&g.id))
+                                        });
                                         if sec.active_page_index >= sec.pages.len() {
                                             sec.active_page_index = sec.pages.len() - 1;
                                         }
@@ -1989,12 +2036,19 @@ impl eframe::App for OmninotesApp {
                                         let mut sorted = indices;
                                         sorted.sort_unstable();
                                         sorted.dedup();
+                                        let mut removed_before_active = 0usize;
                                         for &idx in sorted.iter().rev() {
                                             if idx < sec.pages.len() && sec.pages.len() > 1 {
+                                                if idx < sec.active_page_index {
+                                                    removed_before_active += 1;
+                                                }
                                                 let rem = sec.pages.remove(idx);
                                                 removed_ids.push(rem.id);
                                             }
                                         }
+                                        sec.active_page_index = sec
+                                            .active_page_index
+                                            .saturating_sub(removed_before_active);
                                         if sec.active_page_index >= sec.pages.len() {
                                             sec.active_page_index = sec.pages.len() - 1;
                                         }
@@ -2132,6 +2186,15 @@ impl eframe::App for OmninotesApp {
                                         .filter(|p| p.group_id.as_deref() != Some(&gid))
                                         .count();
                                     if keep_count >= 1 {
+                                        let removed_before_active = sec
+                                            .pages
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(i, p)| {
+                                                *i < sec.active_page_index
+                                                    && p.group_id.as_deref() == Some(&gid)
+                                            })
+                                            .count();
                                         for p in &sec.pages {
                                             if p.group_id.as_deref() == Some(&gid) {
                                                 removed_ids.push(p.id.clone());
@@ -2139,6 +2202,9 @@ impl eframe::App for OmninotesApp {
                                         }
                                         sec.pages.retain(|p| p.group_id.as_deref() != Some(&gid));
                                         sec.page_groups.retain(|g| g.id != gid);
+                                        sec.active_page_index = sec
+                                            .active_page_index
+                                            .saturating_sub(removed_before_active);
                                         if sec.active_page_index >= sec.pages.len() {
                                             sec.active_page_index = sec.pages.len() - 1;
                                         }
@@ -2620,7 +2686,7 @@ impl eframe::App for OmninotesApp {
                 HistoryModalAction::None => {}
                 HistoryModalAction::CreateSnapshot(label) => {
                     let page_ref = self.active_page().clone();
-                    if let Ok(json) = serde_json::to_string(&page_ref) {
+                    if let Ok(json) = page_ref.snapshot_json() {
                         let snap = PageSnapshot {
                             id: Uuid::new_v4().to_string(),
                             timestamp: now_ms(),
@@ -2635,12 +2701,15 @@ impl eframe::App for OmninotesApp {
                 }
                 HistoryModalAction::RestoreSnapshot(snap_id) => {
                     let existing_snaps = self.active_page().snapshots.clone();
+                    let current_page_id = self.active_page().id.clone();
                     if let Some(found) = existing_snaps.iter().find(|s| s.id == snap_id) {
                         if let Ok(mut restored) = serde_json::from_str::<Page>(&found.page_json) {
+                            restored.id = current_page_id;
                             restored.snapshots = existing_snaps;
                             restored.touch();
                             *self.active_page_mut() = restored;
                             self.canvas_state.invalidate_stroke_cache();
+                            self.sync_default_ink_for_page();
                             self.mark_dirty();
                             self.set_toast("Restored page snapshot");
                         }
@@ -2677,6 +2746,8 @@ impl eframe::App for OmninotesApp {
                 sec.pages.insert(insert_idx, page);
                 sec.active_page_index = insert_idx;
                 self.screen = AppScreen::Editor;
+                self.canvas_state.pan = Vec2::ZERO;
+                self.canvas_state.invalidate_stroke_cache();
                 self.sync_default_ink_for_page();
                 self.mark_dirty();
             }
@@ -2760,7 +2831,7 @@ impl eframe::App for OmninotesApp {
             CommandEntry { id: "export_md", label: "Export Current Page as Markdown", category: "Export", shortcut: "" },
             CommandEntry { id: "import_pdf", label: "Import PDF Document Pages", category: "Import", shortcut: "" },
             CommandEntry { id: "toggle_focus", label: "Toggle Distraction-Free Focus Mode", category: "View", shortcut: "F11" },
-            CommandEntry { id: "toggle_theme", label: "Toggle Paper / Ink Theme", category: "View", shortcut: "" },
+            CommandEntry { id: "toggle_theme", label: "Toggle Light / Dark UI Theme", category: "View", shortcut: "" },
             CommandEntry { id: "reset_zoom", label: "Reset Canvas Zoom & Pan", category: "View", shortcut: "Ctrl+0" },
             CommandEntry { id: "clear_page", label: "Clear All Ink & Blocks on Page", category: "Page", shortcut: "" },
             CommandEntry { id: "library", label: "Back to Notebook Library Shelf", category: "Navigation", shortcut: "" },

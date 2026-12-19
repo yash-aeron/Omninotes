@@ -644,6 +644,14 @@ impl Page {
     pub fn touch(&mut self) {
         self.updated_at = now_ms();
     }
+
+    /// Serialize this page for a snapshot without embedding earlier snapshots,
+    /// which would otherwise nest recursively and grow exponentially.
+    pub fn snapshot_json(&self) -> Result<String, serde_json::Error> {
+        let mut snapshot_page = self.clone();
+        snapshot_page.snapshots.clear();
+        serde_json::to_string(&snapshot_page)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -892,6 +900,9 @@ impl WorkspaceData {
                 nb.active_section_id = sec.id.clone();
                 nb.sections.push(sec);
             }
+            if !nb.sections.iter().any(|s| s.id == nb.active_section_id) {
+                nb.active_section_id = nb.sections[0].id.clone();
+            }
             for sec in &mut nb.sections {
                 if sec.pages.is_empty() {
                     sec.pages.push(Page::new(
@@ -1019,5 +1030,36 @@ mod tests {
         assert_eq!(card.leitner_box, 4);
         card.rate_again(t0);
         assert_eq!(card.leitner_box, 1);
+    }
+
+    #[test]
+    fn snapshot_json_does_not_embed_existing_snapshots() {
+        let mut page = Page::new("Snapshot Test", PaperPattern::Ruled, PaperTheme::White);
+        for i in 0..3 {
+            let json = page.snapshot_json().expect("serialize snapshot");
+            let parsed: Page = serde_json::from_str(&json).expect("parse snapshot");
+            assert!(parsed.snapshots.is_empty());
+            page.snapshots.push(PageSnapshot {
+                id: format!("snap-{i}"),
+                timestamp: i,
+                label: format!("Snapshot {i}"),
+                stroke_count: 0,
+                page_json: json,
+            });
+        }
+        let latest: Page =
+            serde_json::from_str(&page.snapshots.last().unwrap().page_json).unwrap();
+        assert!(latest.snapshots.is_empty());
+    }
+
+    #[test]
+    fn ensure_valid_repairs_stale_active_section_id() {
+        let mut ws = WorkspaceData::default_initial();
+        ws.notebooks[0].active_section_id = "missing-section".to_string();
+        ws.ensure_valid();
+        assert_eq!(
+            ws.notebooks[0].active_section_id,
+            ws.notebooks[0].sections[0].id
+        );
     }
 }

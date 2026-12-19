@@ -297,8 +297,9 @@ pub fn show_layers_window(ctx: &egui::Context, page: &mut Page, is_open: &mut bo
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.selectable_label(is_active, "●").clicked() {
+                            if ui.selectable_label(is_active, "●").clicked() && !is_active {
                                 page.active_layer_id = layer.id.clone();
+                                mutated = true;
                             }
                             if ui
                                 .add(egui::TextEdit::singleline(&mut layer.name).desired_width(120.0))
@@ -332,6 +333,11 @@ pub fn show_layers_window(ctx: &egui::Context, page: &mut Page, is_open: &mut bo
                 let removed_id = page.layers[idx].id.clone();
                 page.layers.remove(idx);
                 page.strokes.retain(|s| s.layer_id != removed_id);
+                page.text_blocks.retain(|t| t.layer_id != removed_id);
+                page.code_blocks.retain(|c| c.layer_id != removed_id);
+                page.images.retain(|img| img.layer_id != removed_id);
+                page.tape_strips.retain(|t| t.layer_id != removed_id);
+                page.stickers.retain(|s| s.layer_id != removed_id);
                 if page.active_layer_id == removed_id {
                     page.active_layer_id = page.layers.last().unwrap().id.clone();
                 }
