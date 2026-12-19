@@ -1,7 +1,11 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::engine::security::is_loopback_host_url;
+
+pub const MAX_OPEN_NOTEBOOK_TABS: usize = 5;
 
 pub fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
@@ -876,8 +880,25 @@ impl WorkspaceData {
         }
         self.open_notebook_tabs
             .retain(|id| self.notebooks.iter().any(|n| &n.id == id));
-        if self.open_notebook_tabs.is_empty() {
-            self.open_notebook_tabs.push(self.active_notebook_id.clone());
+        let mut seen_tabs = HashSet::new();
+        self.open_notebook_tabs
+            .retain(|id| seen_tabs.insert(id.clone()));
+        let active_tab = self.active_notebook_id.clone();
+        if !self.open_notebook_tabs.iter().any(|id| id == &active_tab) {
+            self.open_notebook_tabs.push(active_tab.clone());
+        }
+        if self.open_notebook_tabs.len() > MAX_OPEN_NOTEBOOK_TABS {
+            let mut non_active_kept = 0usize;
+            self.open_notebook_tabs.retain(|id| {
+                if id == &active_tab {
+                    true
+                } else if non_active_kept < MAX_OPEN_NOTEBOOK_TABS - 1 {
+                    non_active_kept += 1;
+                    true
+                } else {
+                    false
+                }
+            });
         }
 
         for sz in &mut self.settings.quick_sizes {
@@ -1050,6 +1071,29 @@ mod tests {
         let latest: Page =
             serde_json::from_str(&page.snapshots.last().unwrap().page_json).unwrap();
         assert!(latest.snapshots.is_empty());
+    }
+
+    #[test]
+    fn ensure_valid_bounds_and_deduplicates_open_tabs() {
+        let mut ws = WorkspaceData::default_initial();
+        for i in 1..8 {
+            ws.notebooks.push(Notebook::new(
+                format!("Notebook {i}"),
+                [188, 82, 21, 255],
+                PaperPattern::Ruled,
+                PaperTheme::Ivory,
+            ));
+        }
+        let active = ws.notebooks.last().unwrap().id.clone();
+        ws.active_notebook_id = active.clone();
+        let mut tabs: Vec<String> = ws.notebooks.iter().take(7).map(|n| n.id.clone()).collect();
+        tabs.insert(0, tabs[0].clone());
+        ws.open_notebook_tabs = tabs;
+        ws.ensure_valid();
+        assert!(ws.open_notebook_tabs.len() <= MAX_OPEN_NOTEBOOK_TABS);
+        assert!(ws.open_notebook_tabs.contains(&active));
+        let unique: HashSet<_> = ws.open_notebook_tabs.iter().collect();
+        assert_eq!(unique.len(), ws.open_notebook_tabs.len());
     }
 
     #[test]

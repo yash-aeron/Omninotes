@@ -180,6 +180,9 @@ pub fn show_library_view(
             for nb in notebooks {
                 folders.insert(nb.folder.clone());
             }
+            if state.selected_folder != "All" && !folders.contains(&state.selected_folder) {
+                state.selected_folder = "All".to_string();
+            }
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
                 let mut draw_tab = |label: &str, selected: bool| -> bool {

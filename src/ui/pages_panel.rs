@@ -90,6 +90,38 @@ enum DisplayRow {
     ListItem(usize, Option<[u8; 4]>),
 }
 
+// Fixed virtual-row heights: the actual card content (thumb height + card
+// chrome) varies with the page aspect ratio, so each row is explicitly
+// allocated to its computed height to keep the scroll geometry stable.
+const GROUP_HEADER_ROW_H: f32 = 44.0;
+const LIST_ROW_H: f32 = 72.0;
+// Measured card-frame chrome (margins, page-number row, spacing) with slack.
+const GRID_CARD_CHROME_ROW_H: f32 = 56.0;
+
+fn page_thumb_height(page: &Page, compact_indent: bool) -> f32 {
+    let thumb_w = if compact_indent { 79.0_f32 } else { 84.0_f32 };
+    let aspect = (page.height / page.width.max(1.0)).clamp(0.7, 1.32);
+    (thumb_w * aspect).round()
+}
+
+fn grid_pair_thumb_height(pages: &[Page], idx_a: usize, idx_b: Option<usize>, compact_indent: bool) -> f32 {
+    [Some(idx_a), idx_b]
+        .into_iter()
+        .flatten()
+        .filter_map(|idx| pages.get(idx))
+        .map(|p| page_thumb_height(p, compact_indent))
+        .fold(0.0_f32, f32::max)
+}
+
+fn grid_pair_row_height(
+    pages: &[Page],
+    idx_a: usize,
+    idx_b: Option<usize>,
+    has_group_color: bool,
+) -> f32 {
+    grid_pair_thumb_height(pages, idx_a, idx_b, has_group_color) + GRID_CARD_CHROME_ROW_H
+}
+
 fn mini_icon_btn(
     ui: &mut egui::Ui,
     icon: ToolIcon,
@@ -479,9 +511,11 @@ pub fn show_pages_panel(
             let row_heights: Vec<f32> = rows
                 .iter()
                 .map(|r| match r {
-                    DisplayRow::GroupHeader { .. } => 34.0,
-                    DisplayRow::GridPair(_, _, _) => 148.0,
-                    DisplayRow::ListItem(_, _) => 48.0,
+                    DisplayRow::GroupHeader { .. } => GROUP_HEADER_ROW_H,
+                    DisplayRow::GridPair(a, b, gcol) => {
+                        grid_pair_row_height(pages, *a, *b, gcol.is_some())
+                    }
+                    DisplayRow::ListItem(_, _) => LIST_ROW_H,
                 })
                 .collect();
             let total_h: f32 = row_heights.iter().sum();
@@ -491,6 +525,7 @@ pub fn show_pages_panel(
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show_viewport(ui, |ui, viewport| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     let vis_top = viewport.top() - 80.0;
                     let vis_bot = viewport.bottom() + 80.0;
                     let mut y = 0.0_f32;
@@ -499,10 +534,10 @@ pub fn show_pages_panel(
                     for (row_idx, row) in rows.iter().enumerate() {
                         let rh = row_heights[row_idx];
                         let r_top = y;
-                        let r_bot = y + rh;
-                        y = r_bot;
+                        let r_bot = r_top + rh;
 
                         if r_bot < vis_top {
+                            y = r_bot;
                             continue;
                         }
                         if r_top > vis_bot {
@@ -515,77 +550,97 @@ pub fn show_pages_panel(
                             first_rendered = true;
                         }
 
-                        match row {
-                            DisplayRow::GroupHeader { group_id, count } => {
-                                if let Some(g) = group_map.get(group_id.as_str()) {
-                                    draw_group_header(
-                                        ui,
-                                        g,
-                                        *count,
-                                        pages.len(),
-                                        state,
-                                        &mut action,
-                                    );
-                                }
-                            }
-                            DisplayRow::GridPair(idx_a, maybe_b, gcol) => {
-                                ui.horizontal(|ui| {
-                                    if let Some(col) = gcol {
-                                        let (bar_r, _) = ui.allocate_exact_size(
-                                            Vec2::new(3.0, 140.0),
-                                            Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(
-                                            bar_r,
-                                            CornerRadius::same(2),
-                                            to_color32(*col),
-                                        );
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), rh),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_min_height(rh);
+                                match row {
+                                    DisplayRow::GroupHeader { group_id, count } => {
+                                        if let Some(g) = group_map.get(group_id.as_str()) {
+                                            draw_group_header(
+                                                ui,
+                                                g,
+                                                *count,
+                                                pages.len(),
+                                                state,
+                                                &mut action,
+                                            );
+                                        }
                                     }
-                                    for idx in [*idx_a]
-                                        .into_iter()
-                                        .chain(maybe_b.iter().copied())
-                                    {
-                                        let p = &pages[idx];
+                                    DisplayRow::GridPair(idx_a, maybe_b, gcol) => {
+                                        let bar_h = grid_pair_thumb_height(
+                                            pages,
+                                            *idx_a,
+                                            *maybe_b,
+                                            gcol.is_some(),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            if let Some(col) = gcol {
+                                                let (bar_r, _) = ui.allocate_exact_size(
+                                                    Vec2::new(3.0, bar_h),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    bar_r,
+                                                    CornerRadius::same(2),
+                                                    to_color32(*col),
+                                                );
+                                            }
+                                            for idx in [*idx_a]
+                                                .into_iter()
+                                                .chain(maybe_b.iter().copied())
+                                            {
+                                                let p = &pages[idx];
+                                                let meta = ThumbCardMeta {
+                                                    idx,
+                                                    is_active: idx == active_index,
+                                                    is_selected: state
+                                                        .selected_page_ids
+                                                        .contains(&p.id),
+                                                    select_mode: state.select_mode,
+                                                    total_pages: pages.len(),
+                                                    compact_indent: gcol.is_some(),
+                                                };
+                                                if let Some(tid) = draw_page_thumb_card(
+                                                    ui,
+                                                    p,
+                                                    page_groups,
+                                                    meta,
+                                                    pdf_thumbs,
+                                                    pdf_renderer,
+                                                    &mut state.new_tag_buf,
+                                                    &mut action,
+                                                ) {
+                                                    toggle_sel_id = Some(tid);
+                                                }
+                                            }
+                                        });
+                                    }
+                                    DisplayRow::ListItem(idx, gcol) => {
+                                        let p = &pages[*idx];
                                         let meta = ThumbCardMeta {
-                                            idx,
-                                            is_active: idx == active_index,
+                                            idx: *idx,
+                                            is_active: *idx == active_index,
                                             is_selected: state.selected_page_ids.contains(&p.id),
                                             select_mode: state.select_mode,
                                             total_pages: pages.len(),
                                             compact_indent: gcol.is_some(),
                                         };
-                                        if let Some(tid) = draw_page_thumb_card(
+                                        if let Some(tid) = draw_page_list_row(
                                             ui,
                                             p,
-                                            page_groups,
+                                            *gcol,
                                             meta,
-                                            pdf_thumbs,
-                                            pdf_renderer,
-                                            &mut state.new_tag_buf,
                                             &mut action,
                                         ) {
                                             toggle_sel_id = Some(tid);
                                         }
                                     }
-                                });
-                            }
-                            DisplayRow::ListItem(idx, gcol) => {
-                                let p = &pages[*idx];
-                                let meta = ThumbCardMeta {
-                                    idx: *idx,
-                                    is_active: *idx == active_index,
-                                    is_selected: state.selected_page_ids.contains(&p.id),
-                                    select_mode: state.select_mode,
-                                    total_pages: pages.len(),
-                                    compact_indent: gcol.is_some(),
-                                };
-                                if let Some(tid) =
-                                    draw_page_list_row(ui, p, *gcol, meta, &mut action)
-                                {
-                                    toggle_sel_id = Some(tid);
                                 }
-                            }
-                        }
+                            },
+                        );
+                        y = r_bot;
                     }
 
                     if !first_rendered && total_h > 0.0 {
@@ -1012,5 +1067,153 @@ fn truncate(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         out.push_str("..");
         out
+    }
+}
+
+#[cfg(test)]
+mod virtual_scroll_tests {
+    use super::*;
+    use crate::model::{Page, PageGroup, PaperPattern, PaperTheme, UiTheme};
+
+    fn synth_pages(aspect: f32) -> Vec<Page> {
+        let mut a = Page::new("Test Title", PaperPattern::Ruled, PaperTheme::White);
+        a.height = (a.width * aspect).round();
+        let mut b = a.clone();
+        b.id = "second-page".to_string();
+        vec![a, b]
+    }
+
+    #[test]
+    fn virtual_row_allocations_stay_within_computed_heights() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_editorial_fonts(&ctx);
+        crate::ui::theme::apply_studio_theme(&ctx, UiTheme::Light);
+
+        for compact in [false, true] {
+            for aspect in [0.7_f32, 0.9, 1.0, 1.32] {
+                let pages = synth_pages(aspect);
+                let mut computed = 0.0_f32;
+                let mut measured = 0.0_f32;
+                let _ = ctx.run(Default::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_max_width(240.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let rh = grid_pair_row_height(&pages, 0, Some(1), compact);
+                        let gcol = compact.then_some([32_u8, 94, 166, 255]);
+                        let mut action = PagesPanelAction::None;
+                        let mut buf = String::new();
+                        let mut renderer = PdfRenderWorker::default();
+                        let resp = ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), rh),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_min_height(rh);
+                                ui.horizontal(|ui| {
+                                    if let Some(col) = gcol {
+                                        let bar_h =
+                                            grid_pair_thumb_height(&pages, 0, Some(1), compact);
+                                        let (bar_r, _) = ui.allocate_exact_size(
+                                            Vec2::new(3.0, bar_h),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            bar_r,
+                                            CornerRadius::same(2),
+                                            to_color32(col),
+                                        );
+                                    }
+                                    for (idx, p) in pages.iter().enumerate() {
+                                        let meta = ThumbCardMeta {
+                                            idx,
+                                            is_active: idx == 0,
+                                            is_selected: false,
+                                            select_mode: false,
+                                            total_pages: pages.len(),
+                                            compact_indent: compact,
+                                        };
+                                        draw_page_thumb_card(
+                                            ui,
+                                            p,
+                                            &[],
+                                            meta,
+                                            &HashMap::new(),
+                                            &mut renderer,
+                                            &mut buf,
+                                            &mut action,
+                                        );
+                                    }
+                                });
+                            },
+                        );
+                        computed = rh;
+                        measured = resp.response.rect.height();
+                    });
+                });
+                assert!(
+                    measured <= computed + 0.51,
+                    "grid row overflowed: compact={compact} aspect={aspect} measured={measured} computed={computed}"
+                );
+            }
+        }
+
+        let pages = synth_pages(0.7);
+        let (mut list_computed, mut list_measured) = (0.0_f32, 0.0_f32);
+        let (mut header_computed, mut header_measured) = (0.0_f32, 0.0_f32);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_max_width(240.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut action = PagesPanelAction::None;
+                let mut state = PagesPanelState::default();
+                let list_resp = ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), LIST_ROW_H),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_height(LIST_ROW_H);
+                        draw_page_list_row(
+                            ui,
+                            &pages[0],
+                            Some([32, 94, 166, 255]),
+                            ThumbCardMeta {
+                                idx: 0,
+                                is_active: false,
+                                is_selected: false,
+                                select_mode: false,
+                                total_pages: 2,
+                                compact_indent: true,
+                            },
+                            &mut action,
+                        );
+                    },
+                );
+                list_computed = LIST_ROW_H;
+                list_measured = list_resp.response.rect.height();
+
+                let group = PageGroup {
+                    id: "g".into(),
+                    name: "Group 1".into(),
+                    color: [32, 94, 166, 255],
+                    collapsed: false,
+                };
+                let header_resp = ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), GROUP_HEADER_ROW_H),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_height(GROUP_HEADER_ROW_H);
+                        draw_group_header(ui, &group, 2, 2, &mut state, &mut action);
+                    },
+                );
+                header_computed = GROUP_HEADER_ROW_H;
+                header_measured = header_resp.response.rect.height();
+            });
+        });
+        assert!(
+            list_measured <= list_computed + 0.51,
+            "list row overflowed: measured={list_measured} computed={list_computed}"
+        );
+        assert!(
+            header_measured <= header_computed + 0.51,
+            "group header overflowed: measured={header_measured} computed={header_computed}"
+        );
     }
 }

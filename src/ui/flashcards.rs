@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use crate::model::{now_ms, Flashcard, Notebook};
@@ -11,6 +13,33 @@ pub struct FlashcardsModalState {
     pub new_front: String,
     pub new_back: String,
     pub show_all_cards: bool,
+    /// Card IDs already rated in the current study session so practice-all
+    /// advances instead of repeatedly showing the first card.
+    pub practiced_card_ids: HashSet<String>,
+}
+
+impl FlashcardsModalState {
+    pub fn reset_practice_session(&mut self) {
+        self.practiced_card_ids.clear();
+        self.flipped = false;
+    }
+}
+
+/// Indices of cards still eligible for the current study session.
+pub fn study_card_indices(
+    cards: &[Flashcard],
+    practice_all: bool,
+    practiced_card_ids: &HashSet<String>,
+    now: i64,
+) -> Vec<usize> {
+    cards
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            !practiced_card_ids.contains(&c.id) && (practice_all || c.is_due(now))
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// Parse `Q: ...` / `A: ...` pairs from AI Second Brain markdown output into Flashcards.
@@ -63,6 +92,7 @@ pub fn show_flashcards_modal(
     state: &mut FlashcardsModalState,
 ) -> bool {
     if !state.is_open {
+        state.reset_practice_session();
         return false;
     }
 
@@ -78,13 +108,12 @@ pub fn show_flashcards_modal(
         .default_height(440.0)
         .show(ctx, |ui| {
             let total = notebook.flashcards.len();
-            let due_indices: Vec<usize> = notebook
-                .flashcards
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| state.show_all_cards || c.is_due(now))
-                .map(|(i, _)| i)
-                .collect();
+            let due_indices = study_card_indices(
+                &notebook.flashcards,
+                state.show_all_cards,
+                &state.practiced_card_ids,
+                now,
+            );
             let mastered = notebook
                 .flashcards
                 .iter()
@@ -106,13 +135,14 @@ pub fn show_flashcards_modal(
                         .clicked()
                     {
                         state.study_mode = false;
+                        state.reset_practice_session();
                     }
                     if ui
                         .selectable_label(state.study_mode, "Study Mode")
                         .clicked()
                     {
                         state.study_mode = true;
-                        state.flipped = false;
+                        state.reset_practice_session();
                     }
                 });
             });
@@ -127,7 +157,12 @@ pub fn show_flashcards_modal(
             ui.separator();
 
             if state.study_mode {
-                ui.checkbox(&mut state.show_all_cards, "Practice all cards (include non-due)");
+                if ui
+                    .checkbox(&mut state.show_all_cards, "Practice all cards (include non-due)")
+                    .changed()
+                {
+                    state.reset_practice_session();
+                }
                 ui.add_space(8.0);
 
                 if let Some(&card_idx) = due_indices.first() {
@@ -187,7 +222,9 @@ pub fn show_flashcards_modal(
                                 )
                                 .clicked()
                             {
+                                let card_id = notebook.flashcards[card_idx].id.clone();
                                 notebook.flashcards[card_idx].rate_again(now);
+                                state.practiced_card_ids.insert(card_id);
                                 state.flipped = false;
                                 mutated = true;
                             }
@@ -198,7 +235,9 @@ pub fn show_flashcards_modal(
                                 )
                                 .clicked()
                             {
+                                let card_id = notebook.flashcards[card_idx].id.clone();
                                 notebook.flashcards[card_idx].rate_good(now);
+                                state.practiced_card_ids.insert(card_id);
                                 state.flipped = false;
                                 mutated = true;
                             }
@@ -209,7 +248,9 @@ pub fn show_flashcards_modal(
                                 )
                                 .clicked()
                             {
+                                let card_id = notebook.flashcards[card_idx].id.clone();
                                 notebook.flashcards[card_idx].rate_easy(now);
+                                state.practiced_card_ids.insert(card_id);
                                 state.flipped = false;
                                 mutated = true;
                             }
@@ -258,7 +299,7 @@ pub fn show_flashcards_modal(
                     }
                     if total > 0 && ui.button("Start Study Session").clicked() {
                         state.study_mode = true;
-                        state.flipped = false;
+                        state.reset_practice_session();
                     }
                 });
 
@@ -299,6 +340,7 @@ pub fn show_flashcards_modal(
 
     if !open {
         state.is_open = false;
+        state.reset_practice_session();
     }
     if mutated {
         notebook.updated_at = now;
@@ -317,5 +359,28 @@ mod tests {
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].front, "What is Rust ownership?");
         assert_eq!(cards[1].back, "Resource Acquisition Is Initialization");
+    }
+
+    #[test]
+    fn practice_all_advances_after_rating_cards() {
+        let now = now_ms();
+        let mut cards = vec![
+            Flashcard::new("Q1", "A1"),
+            Flashcard::new("Q2", "A2"),
+        ];
+        cards[0].due_at_ms = now + 86_400_000;
+        cards[1].due_at_ms = now + 86_400_000;
+        let mut practiced = HashSet::new();
+
+        let all = study_card_indices(&cards, true, &practiced, now);
+        assert_eq!(all, vec![0, 1]);
+        // Not due yet, so normal mode skips both.
+        assert!(study_card_indices(&cards, false, &practiced, now).is_empty());
+
+        practiced.insert(cards[0].id.clone());
+        assert_eq!(study_card_indices(&cards, true, &practiced, now), vec![1]);
+
+        practiced.insert(cards[1].id.clone());
+        assert!(study_card_indices(&cards, true, &practiced, now).is_empty());
     }
 }

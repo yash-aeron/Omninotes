@@ -8,7 +8,7 @@ use crate::engine::ink::{build_stroke_ribbon, stroke_to_svg_path};
 use crate::engine::pdf_render::render_pdf_page_sync;
 use crate::engine::raster::render_page_to_png;
 use crate::engine::storage::resolve_pdf_path;
-use crate::model::{Page, PaperPattern, PenType};
+use crate::model::{Page, PaperPattern, PenType, StickerKind};
 
 fn rgb_norm(c: [u8; 4]) -> (f32, f32, f32) {
     (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0)
@@ -38,6 +38,75 @@ fn sanitize_pdf_ascii(s: &str) -> String {
             }
         })
         .collect()
+}
+
+fn image_mime(base64_data: &str) -> &'static str {
+    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(base64_data) else {
+        return "image/png";
+    };
+    if raw.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if raw.len() >= 12 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
+        "image/webp"
+    } else if raw.starts_with(b"GIF8") {
+        "image/gif"
+    } else {
+        "image/png"
+    }
+}
+
+fn sticker_colors(kind: StickerKind) -> ([u8; 4], [u8; 4]) {
+    match kind {
+        StickerKind::StickyNoteYellow => ([254, 240, 138, 255], [30, 41, 59, 255]),
+        StickerKind::StickyNoteBlue => ([191, 219, 254, 255], [15, 23, 42, 255]),
+        StickerKind::StickyNotePink => ([251, 207, 232, 255], [30, 27, 46, 255]),
+        StickerKind::StickyNoteMint => ([167, 243, 208, 255], [15, 41, 30, 255]),
+        StickerKind::BadgeImportant => ([175, 48, 41, 255], [255, 255, 255, 255]),
+        StickerKind::BadgeTodo => ([188, 82, 21, 255], [255, 255, 255, 255]),
+        StickerKind::BadgeExam => ([173, 131, 1, 255], [0, 0, 0, 255]),
+        StickerKind::BadgeIdea => ([102, 128, 11, 255], [255, 255, 255, 255]),
+        StickerKind::CheckBox => ([241, 245, 249, 255], [15, 23, 42, 255]),
+        StickerKind::Star => ([250, 204, 21, 255], [120, 53, 15, 255]),
+        StickerKind::CalloutArrow => ([99, 102, 241, 255], [255, 255, 255, 255]),
+    }
+}
+
+fn sticker_text(kind: StickerKind, text: &str, checked: bool) -> String {
+    match kind {
+        StickerKind::CheckBox => {
+            format!("[{}] {text}", if checked { "x" } else { " " })
+        }
+        _ if kind.is_editable() => text.to_string(),
+        StickerKind::Star => "*".to_string(),
+        _ => kind.label().to_string(),
+    }
+}
+
+fn pdf_line(ops: &mut Vec<Operation>, h: f32, x1: f32, y1: f32, x2: f32, y2: f32) {
+    ops.push(Operation::new(
+        "m",
+        vec![x1.into(), (h - y1).into()],
+    ));
+    ops.push(Operation::new(
+        "l",
+        vec![x2.into(), (h - y2).into()],
+    ));
+    ops.push(Operation::new("S", vec![]));
+}
+
+fn pdf_dot(ops: &mut Vec<Operation>, h: f32, x: f32, y: f32, radius: f32) {
+    ops.push(Operation::new(
+        "re",
+        vec![
+            (x - radius).into(),
+            (h - y - radius).into(),
+            (radius * 2.0).into(),
+            (radius * 2.0).into(),
+        ],
+    ));
+    ops.push(Operation::new("f", vec![]));
 }
 
 /// Export one or more pages to a true multi-page vector PDF using `lopdf`.
@@ -71,6 +140,12 @@ pub fn export_notebook_to_pdf(pages: &[Page], _title: &str) -> Result<Vec<u8>, S
         let w = page.width.max(200.0);
         let h = page.height.max(200.0);
         let palette = page.theme.palette();
+        let visible_layers: std::collections::HashSet<&str> = page
+            .layers
+            .iter()
+            .filter(|l| l.visible)
+            .map(|l| l.id.as_str())
+            .collect();
         let mut ops: Vec<Operation> = Vec::new();
 
         // Background fill
@@ -194,50 +269,106 @@ pub fn export_notebook_to_pdf(pages: &[Page], _title: &str) -> Result<Vec<u8>, S
         let (lr, lg, lb) = rgb_norm(palette.line);
         let (ar, ag, ab) = rgb_norm(palette.accent);
         ops.push(Operation::new("RG", vec![lr.into(), lg.into(), lb.into()]));
+        ops.push(Operation::new("rg", vec![lr.into(), lg.into(), lb.into()]));
         ops.push(Operation::new("w", vec![0.8.into()]));
 
         match page.pattern {
+            PaperPattern::Blank => {}
             PaperPattern::Ruled | PaperPattern::DailyJournal | PaperPattern::MeetingNotes => {
                 let mut y = 96.0_f32;
                 while y < h - 32.0 {
-                    ops.push(Operation::new("m", vec![0.0.into(), (h - y).into()]));
-                    ops.push(Operation::new("l", vec![w.into(), (h - y).into()]));
-                    ops.push(Operation::new("S", vec![]));
+                    pdf_line(&mut ops, h, 0.0, y, w, y);
                     y += 32.0;
                 }
                 if page.pattern == PaperPattern::Ruled {
                     ops.push(Operation::new("RG", vec![ar.into(), ag.into(), ab.into()]));
-                    ops.push(Operation::new("m", vec![82.0.into(), 0.0.into()]));
-                    ops.push(Operation::new("l", vec![82.0.into(), h.into()]));
-                    ops.push(Operation::new("S", vec![]));
+                    ops.push(Operation::new("w", vec![1.5.into()]));
+                    pdf_line(&mut ops, h, 82.0, 0.0, 82.0, h);
+                    ops.push(Operation::new("RG", vec![lr.into(), lg.into(), lb.into()]));
+                    ops.push(Operation::new("w", vec![0.8.into()]));
                 }
             }
             PaperPattern::Grid => {
                 let mut x = 28.0_f32;
                 while x < w {
-                    ops.push(Operation::new("m", vec![x.into(), 0.0.into()]));
-                    ops.push(Operation::new("l", vec![x.into(), h.into()]));
-                    ops.push(Operation::new("S", vec![]));
+                    pdf_line(&mut ops, h, x, 0.0, x, h);
                     x += 28.0;
                 }
                 let mut y = 28.0_f32;
                 while y < h {
-                    ops.push(Operation::new("m", vec![0.0.into(), (h - y).into()]));
-                    ops.push(Operation::new("l", vec![w.into(), (h - y).into()]));
-                    ops.push(Operation::new("S", vec![]));
+                    pdf_line(&mut ops, h, 0.0, y, w, y);
                     y += 28.0;
                 }
             }
-            PaperPattern::Cornell | PaperPattern::LectureNotes => {
-                ops.push(Operation::new("RG", vec![ar.into(), ag.into(), ab.into()]));
-                ops.push(Operation::new("m", vec![0.0.into(), (h - 100.0).into()]));
-                ops.push(Operation::new("l", vec![w.into(), (h - 100.0).into()]));
-                ops.push(Operation::new("S", vec![]));
-                ops.push(Operation::new("m", vec![220.0.into(), (h - 100.0).into()]));
-                ops.push(Operation::new("l", vec![220.0.into(), 180.0.into()]));
-                ops.push(Operation::new("S", vec![]));
+            PaperPattern::Dotted => {
+                let step = 28.0_f32;
+                let mut y = step;
+                while y < h {
+                    let mut x = step;
+                    while x < w {
+                        pdf_dot(&mut ops, h, x, y, 1.4);
+                        x += step;
+                    }
+                    y += step;
+                }
             }
-            _ => {}
+            PaperPattern::Cornell | PaperPattern::LectureNotes => {
+                let header_y = 100.0_f32;
+                let cue_x = 220.0_f32;
+                let summary_y = h - 180.0_f32;
+                ops.push(Operation::new("RG", vec![ar.into(), ag.into(), ab.into()]));
+                ops.push(Operation::new("w", vec![1.5.into()]));
+                pdf_line(&mut ops, h, 0.0, header_y, w, header_y);
+                pdf_line(&mut ops, h, cue_x, header_y, cue_x, summary_y);
+                pdf_line(&mut ops, h, 0.0, summary_y, w, summary_y);
+                ops.push(Operation::new("RG", vec![lr.into(), lg.into(), lb.into()]));
+                ops.push(Operation::new("w", vec![0.9.into()]));
+                let mut y = header_y + 30.0;
+                while y < summary_y - 8.0 {
+                    pdf_line(&mut ops, h, cue_x + 8.0, y, w - 16.0, y);
+                    y += 30.0;
+                }
+                ops.push(Operation::new("w", vec![0.8.into()]));
+            }
+            PaperPattern::CodeSplit => {
+                let split_x = w * 0.46;
+                ops.push(Operation::new("RG", vec![ar.into(), ag.into(), ab.into()]));
+                ops.push(Operation::new("w", vec![1.5.into()]));
+                pdf_line(&mut ops, h, split_x, 0.0, split_x, h);
+                ops.push(Operation::new("RG", vec![lr.into(), lg.into(), lb.into()]));
+                ops.push(Operation::new("w", vec![0.9.into()]));
+                let mut y = 64.0_f32;
+                while y < h - 24.0 {
+                    pdf_line(&mut ops, h, 16.0, y, split_x - 16.0, y);
+                    y += 30.0;
+                }
+                ops.push(Operation::new("w", vec![0.8.into()]));
+            }
+            PaperPattern::Music => {
+                let mut staff_top = 80.0_f32;
+                while staff_top + 60.0 < h {
+                    for line_i in 0..5 {
+                        let y = staff_top + (line_i as f32) * 10.0;
+                        pdf_line(&mut ops, h, 44.0, y, w - 44.0, y);
+                    }
+                    staff_top += 96.0;
+                }
+            }
+            PaperPattern::Isometric => {
+                let step = 32.0_f32;
+                let mut row = 0usize;
+                let mut y = step;
+                while y < h {
+                    let offset = if row % 2 == 1 { step * 0.5 } else { 0.0 };
+                    let mut x = step + offset;
+                    while x < w {
+                        pdf_dot(&mut ops, h, x, y, 1.3);
+                        x += step;
+                    }
+                    y += step * 0.866;
+                    row += 1;
+                }
+            }
         }
 
         // Vector ink strokes
@@ -267,8 +398,82 @@ pub fn export_notebook_to_pdf(pages: &[Page], _title: &str) -> Result<Vec<u8>, S
             }
         }
 
-        // Text blocks
-        for tb in &page.text_blocks {
+        // Study tape strips on visible layers
+        for tape in &page.tape_strips {
+            if !visible_layers.contains(tape.layer_id.as_str()) {
+                continue;
+            }
+            let (tr, tg, tb) = rgb_norm(tape.color);
+            ops.push(Operation::new("rg", vec![tr.into(), tg.into(), tb.into()]));
+            ops.push(Operation::new(
+                "re",
+                vec![
+                    tape.x.into(),
+                    (h - tape.y - tape.height).into(),
+                    tape.width.into(),
+                    tape.height.into(),
+                ],
+            ));
+            if tape.revealed {
+                ops.push(Operation::new("RG", vec![tr.into(), tg.into(), tb.into()]));
+                ops.push(Operation::new("w", vec![1.5.into()]));
+                ops.push(Operation::new("S", vec![]));
+                ops.push(Operation::new("w", vec![0.8.into()]));
+                ops.push(Operation::new("RG", vec![lr.into(), lg.into(), lb.into()]));
+            } else {
+                ops.push(Operation::new("f", vec![]));
+                let label = sanitize_pdf_ascii("TAPE (Click to Reveal)");
+                let approx_w = label.chars().count() as f32 * 10.0 * 0.5;
+                let tx = (tape.x + (tape.width - approx_w) / 2.0).max(tape.x + 4.0);
+                let ty = tape.y + tape.height / 2.0 + 3.5;
+                ops.push(Operation::new("BT", vec![]));
+                ops.push(Operation::new("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]));
+                ops.push(Operation::new("Tf", vec!["F1".into(), 10.0.into()]));
+                ops.push(Operation::new("Td", vec![tx.into(), (h - ty).into()]));
+                ops.push(Operation::new("Tj", vec![Object::string_literal(label)]));
+                ops.push(Operation::new("ET", vec![]));
+            }
+        }
+
+        // Stickers and sticky notes on visible layers
+        for st in &page.stickers {
+            if !visible_layers.contains(st.layer_id.as_str()) {
+                continue;
+            }
+            let (bg, fg) = sticker_colors(st.kind);
+            let (br, bg_g, bb) = rgb_norm(bg);
+            let (fr, fg_g, fb) = rgb_norm(fg);
+            ops.push(Operation::new("rg", vec![br.into(), bg_g.into(), bb.into()]));
+            ops.push(Operation::new(
+                "re",
+                vec![
+                    st.x.into(),
+                    (h - st.y - st.height).into(),
+                    st.width.into(),
+                    st.height.into(),
+                ],
+            ));
+            ops.push(Operation::new("f", vec![]));
+            let label = sanitize_pdf_ascii(&sticker_text(st.kind, &st.text, st.checked));
+            if !label.is_empty() {
+                ops.push(Operation::new("BT", vec![]));
+                ops.push(Operation::new("rg", vec![fr.into(), fg_g.into(), fb.into()]));
+                ops.push(Operation::new("Tf", vec!["F1".into(), 12.0.into()]));
+                ops.push(Operation::new(
+                    "Td",
+                    vec![(st.x + 10.0).into(), (h - (st.y + 20.0)).into()],
+                ));
+                ops.push(Operation::new("Tj", vec![Object::string_literal(label)]));
+                ops.push(Operation::new("ET", vec![]));
+            }
+        }
+
+        // Text blocks on visible layers
+        for tb in page
+            .text_blocks
+            .iter()
+            .filter(|tb| visible_layers.contains(tb.layer_id.as_str()))
+        {
             let (tr, tg, tb_col) = rgb_norm(tb.color);
             let mut y_cursor = tb.y + tb.font_size;
             for line in tb.text.lines() {
@@ -283,8 +488,12 @@ pub fn export_notebook_to_pdf(pages: &[Page], _title: &str) -> Result<Vec<u8>, S
             }
         }
 
-        // Code blocks
-        for cb in &page.code_blocks {
+        // Code blocks on visible layers
+        for cb in page
+            .code_blocks
+            .iter()
+            .filter(|cb| visible_layers.contains(cb.layer_id.as_str()))
+        {
             let (dr, dg, db) = rgb_norm(palette.default_ink);
             let mut y_cursor = cb.y + 18.0;
             for line in cb.code.lines() {
@@ -367,7 +576,15 @@ pub fn export_page_to_svg(page: &Page) -> String {
     );
     let _ = writeln!(svg, "  <rect width=\"100%\" height=\"100%\" fill=\"{bg}\" />");
 
+    let visible_layers: std::collections::HashSet<&str> = page
+        .layers
+        .iter()
+        .filter(|l| l.visible)
+        .map(|l| l.id.as_str())
+        .collect();
+
     match page.pattern {
+        PaperPattern::Blank => {}
         PaperPattern::Ruled | PaperPattern::DailyJournal | PaperPattern::MeetingNotes => {
             let mut y = 96.0_f32;
             while y < h - 32.0 {
@@ -402,7 +619,118 @@ pub fn export_page_to_svg(page: &Page) -> String {
                 y += 28.0;
             }
         }
-        _ => {}
+        PaperPattern::Dotted => {
+            let step = 28.0_f32;
+            let mut y = step;
+            while y < h {
+                let mut x = step;
+                while x < w {
+                    let _ = writeln!(
+                        svg,
+                        "  <circle cx=\"{x}\" cy=\"{y}\" r=\"1.4\" fill=\"{line}\" />"
+                    );
+                    x += step;
+                }
+                y += step;
+            }
+        }
+        PaperPattern::Cornell | PaperPattern::LectureNotes => {
+            let header_y = 100.0_f32;
+            let cue_x = 220.0_f32;
+            let summary_y = h - 180.0_f32;
+            let _ = writeln!(
+                svg,
+                "  <line x1=\"0\" y1=\"{header_y}\" x2=\"{w}\" y2=\"{header_y}\" stroke=\"{accent}\" stroke-width=\"1.5\" />"
+            );
+            let _ = writeln!(
+                svg,
+                "  <line x1=\"{cue_x}\" y1=\"{header_y}\" x2=\"{cue_x}\" y2=\"{summary_y}\" stroke=\"{accent}\" stroke-width=\"1.5\" />"
+            );
+            let _ = writeln!(
+                svg,
+                "  <line x1=\"0\" y1=\"{summary_y}\" x2=\"{w}\" y2=\"{summary_y}\" stroke=\"{accent}\" stroke-width=\"1.5\" />"
+            );
+            let mut y = header_y + 30.0;
+            while y < summary_y - 8.0 {
+                let _ = writeln!(
+                    svg,
+                    "  <line x1=\"{}\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{line}\" stroke-width=\"0.9\" />",
+                    cue_x + 8.0,
+                    w - 16.0
+                );
+                y += 30.0;
+            }
+        }
+        PaperPattern::CodeSplit => {
+            let split_x = w * 0.46;
+            let _ = writeln!(
+                svg,
+                "  <line x1=\"{split_x}\" y1=\"0\" x2=\"{split_x}\" y2=\"{h}\" stroke=\"{accent}\" stroke-width=\"1.5\" />"
+            );
+            let mut y = 64.0_f32;
+            while y < h - 24.0 {
+                let _ = writeln!(
+                    svg,
+                    "  <line x1=\"16\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{line}\" stroke-width=\"0.9\" />",
+                    split_x - 16.0
+                );
+                y += 30.0;
+            }
+        }
+        PaperPattern::Music => {
+            let mut staff_top = 80.0_f32;
+            while staff_top + 60.0 < h {
+                for line_i in 0..5 {
+                    let y = staff_top + (line_i as f32) * 10.0;
+                    let _ = writeln!(
+                        svg,
+                        "  <line x1=\"44\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{line}\" stroke-width=\"1\" />",
+                        w - 44.0
+                    );
+                }
+                staff_top += 96.0;
+            }
+        }
+        PaperPattern::Isometric => {
+            let step = 32.0_f32;
+            let mut row = 0usize;
+            let mut y = step;
+            while y < h {
+                let offset = if row % 2 == 1 { step * 0.5 } else { 0.0 };
+                let mut x = step + offset;
+                while x < w {
+                    let _ = writeln!(
+                        svg,
+                        "  <circle cx=\"{x}\" cy=\"{y}\" r=\"1.3\" fill=\"{line}\" />"
+                    );
+                    x += step;
+                }
+                y += step * 0.866;
+                row += 1;
+            }
+        }
+    }
+
+    for layer in &page.layers {
+        if !layer.visible {
+            continue;
+        }
+        for img_el in page.images.iter().filter(|i| i.layer_id == layer.id) {
+            if img_el.base64_data.is_empty() {
+                continue;
+            }
+            let mime = image_mime(&img_el.base64_data);
+            let _ = writeln!(
+                svg,
+                "  <image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" href=\"data:{mime};base64,{}\" preserveAspectRatio=\"none\" opacity=\"{:.3}\" />",
+                img_el.x,
+                img_el.y,
+                img_el.width,
+                img_el.height,
+                layer.opacity.clamp(0.0, 1.0),
+                img_el.base64_data
+            );
+        }
     }
 
     for layer in &page.layers {
@@ -428,7 +756,66 @@ pub fn export_page_to_svg(page: &Page) -> String {
         }
     }
 
-    for tb in &page.text_blocks {
+    for tape in &page.tape_strips {
+        if !visible_layers.contains(tape.layer_id.as_str()) {
+            continue;
+        }
+        let color = hex_color(tape.color);
+        if tape.revealed {
+            let _ = writeln!(
+                svg,
+                "  <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"4\" fill=\"{color}\" fill-opacity=\"0.13\" stroke=\"{color}\" stroke-width=\"1.5\" />",
+                tape.x, tape.y, tape.width, tape.height
+            );
+        } else {
+            let _ = writeln!(
+                svg,
+                "  <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"4\" fill=\"{color}\" fill-opacity=\"0.95\" />",
+                tape.x, tape.y, tape.width, tape.height
+            );
+            let _ = writeln!(
+                svg,
+                "  <text x=\"{}\" y=\"{}\" fill=\"#ffffff\" font-size=\"10.5\" font-family=\"sans-serif\" text-anchor=\"middle\">TAPE (Click to Reveal)</text>",
+                tape.x + tape.width / 2.0,
+                tape.y + tape.height / 2.0 + 3.5
+            );
+        }
+    }
+
+    for st in &page.stickers {
+        if !visible_layers.contains(st.layer_id.as_str()) {
+            continue;
+        }
+        let (bg, fg) = sticker_colors(st.kind);
+        let bg_hex = hex_color(bg);
+        let fg_hex = hex_color(fg);
+        let _ = writeln!(
+            svg,
+            "  <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"8\" fill=\"{bg_hex}\" stroke=\"#00000028\" stroke-width=\"1\" />",
+            st.x, st.y, st.width, st.height
+        );
+        let label = sticker_text(st.kind, &st.text, st.checked);
+        if !label.is_empty() {
+            let escaped = xml_escape(&label);
+            let lines: Vec<&str> = escaped.lines().collect();
+            let line_count = lines.len().max(1);
+            let first_y = st.y + (st.height - (line_count as f32 - 1.0) * 17.0) / 2.0 + 5.0;
+            for (i, line) in lines.iter().enumerate() {
+                let _ = writeln!(
+                    svg,
+                    "  <text x=\"{}\" y=\"{}\" fill=\"{fg_hex}\" font-size=\"12.5\" font-family=\"sans-serif\">{line}</text>",
+                    st.x + 10.0,
+                    first_y + i as f32 * 17.0
+                );
+            }
+        }
+    }
+
+    for tb in page
+        .text_blocks
+        .iter()
+        .filter(|tb| visible_layers.contains(tb.layer_id.as_str()))
+    {
         let fill = hex_color(tb.color);
         let escaped = xml_escape(&tb.text);
         let _ = writeln!(
@@ -440,7 +827,11 @@ pub fn export_page_to_svg(page: &Page) -> String {
         );
     }
 
-    for cb in &page.code_blocks {
+    for cb in page
+        .code_blocks
+        .iter()
+        .filter(|cb| visible_layers.contains(cb.layer_id.as_str()))
+    {
         let escaped = xml_escape(&cb.code);
         let _ = writeln!(
             svg,
@@ -594,5 +985,94 @@ mod tests {
         let p2_text = parsed.extract_text(&[2]).unwrap_or_default();
         assert!(p1_text.contains("MARKER_PAGE_1"));
         assert!(p2_text.contains("MARKER_PAGE_3"));
+    }
+
+    #[test]
+    fn export_skips_hidden_layer_text_and_includes_svg_media_and_templates() {
+        use crate::model::{ImageElement, StickerElement, TapeStrip};
+        let mut page = Page::new("Hidden Layer Test", PaperPattern::Cornell, PaperTheme::White);
+        page.layers[0].visible = false; // default layer-1 is hidden
+        page.text_blocks.push(TextBlock {
+            id: "t-hidden".into(),
+            layer_id: "layer-1".into(),
+            x: 40.0,
+            y: 40.0,
+            width: 200.0,
+            height: 40.0,
+            text: "SECRET_TYPED_TEXT".into(),
+            font_size: 16.0,
+            color: [15, 23, 42, 255],
+        });
+        page.code_blocks.push(CodeBlock {
+            id: "c-hidden".into(),
+            layer_id: "layer-1".into(),
+            x: 40.0,
+            y: 100.0,
+            width: 200.0,
+            height: 80.0,
+            language: "rust".into(),
+            code: "SECRET_TYPED_CODE".into(),
+        });
+        page.text_blocks.push(TextBlock {
+            id: "t-visible".into(),
+            layer_id: "layer-2".into(),
+            x: 40.0,
+            y: 300.0,
+            width: 200.0,
+            height: 40.0,
+            text: "VISIBLE_NOTE".into(),
+            font_size: 16.0,
+            color: [15, 23, 42, 255],
+        });
+        page.images.push(ImageElement {
+            id: "img-1".into(),
+            layer_id: "layer-2".into(),
+            x: 100.0,
+            y: 400.0,
+            width: 100.0,
+            height: 100.0,
+            base64_data: "iVBORw0KGgo=".into(),
+            name: "dot.png".into(),
+        });
+        page.stickers.push(StickerElement {
+            id: "st-1".into(),
+            layer_id: "layer-2".into(),
+            x: 300.0,
+            y: 400.0,
+            width: 190.0,
+            height: 140.0,
+            kind: StickerKind::StickyNoteYellow,
+            text: "STICKY_NOTE".into(),
+            checked: false,
+        });
+        page.tape_strips.push(TapeStrip {
+            id: "tape-1".into(),
+            layer_id: "layer-2".into(),
+            x: 300.0,
+            y: 600.0,
+            width: 180.0,
+            height: 32.0,
+            color: [203, 213, 225, 255],
+            revealed: false,
+            label: String::new(),
+        });
+
+        let svg = export_page_to_svg(&page);
+        assert!(!svg.contains("SECRET_TYPED_TEXT"), "hidden layer text leaked into SVG");
+        assert!(!svg.contains("SECRET_TYPED_CODE"), "hidden layer code leaked into SVG");
+        assert!(svg.contains("VISIBLE_NOTE"));
+        assert!(svg.contains("<image "), "SVG should embed visible images");
+        assert!(svg.contains("STICKY_NOTE"), "SVG should render stickers");
+        assert!(svg.contains("TAPE (Click to Reveal)"), "SVG should render tape strips");
+        assert!(svg.contains("y1=\"580\""), "Cornell summary line should be rendered");
+
+        let pdf = export_notebook_to_pdf(&[page], "Hidden Layer").unwrap();
+        let parsed = Document::load_mem(&pdf).unwrap();
+        let text = parsed.extract_text(&[1]).unwrap_or_default();
+        assert!(!text.contains("SECRET_TYPED_TEXT"), "hidden layer text leaked into PDF");
+        assert!(!text.contains("SECRET_TYPED_CODE"), "hidden layer code leaked into PDF");
+        assert!(text.contains("VISIBLE_NOTE"));
+        assert!(text.contains("STICKY_NOTE"));
+        assert!(text.contains("TAPE (Click to Reveal)"));
     }
 }

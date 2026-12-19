@@ -2216,9 +2216,11 @@ dependencies = [
 name = "omninotes"
 version = "2.4.0"
 dependencies = [
+ "ab_glyph",
  "base64 0.22.1",
  "directories",
  "eframe",
+ "epaint_default_fonts",
  "image",
  "jiff",
  "lopdf",

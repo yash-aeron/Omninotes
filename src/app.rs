@@ -29,7 +29,7 @@ use crate::history::{PageContentState, PageHistory};
 use crate::model::{
     now_ms, CodeBlock, CustomElement, ImageElement, Notebook, Page, PageGroup, PageSnapshot,
     PaperPattern, PaperTheme, PenType, Section, ShapeKind, StickerElement, StickerKind,
-    StrokeStyle, TextBlock, UiTheme, ViewMode, WorkspaceData,
+    StrokeStyle, TextBlock, UiTheme, ViewMode, WorkspaceData, MAX_OPEN_NOTEBOOK_TABS,
 };
 use crate::ui::ai_panel::{show_ai_panel, AiPanelAction, AiPanelState};
 use crate::ui::canvas::{show_stylus_canvas, CanvasEvent, CanvasUiState};
@@ -276,9 +276,18 @@ impl OmninotesApp {
     }
 
     fn ensure_tab_open(&mut self, nb_id: &str) {
-        if !self.workspace.open_notebook_tabs.iter().any(|t| t == nb_id) {
-            self.workspace.open_notebook_tabs.push(nb_id.to_string());
+        if self.workspace.open_notebook_tabs.iter().any(|t| t == nb_id) {
+            return;
         }
+        if self.workspace.open_notebook_tabs.len() >= MAX_OPEN_NOTEBOOK_TABS {
+            let active_id = self.workspace.active_notebook_id.clone();
+            if let Some(pos) = self.workspace.open_notebook_tabs.iter().position(|t| {
+                t != nb_id && t != &active_id
+            }) {
+                self.workspace.open_notebook_tabs.remove(pos);
+            }
+        }
+        self.workspace.open_notebook_tabs.push(nb_id.to_string());
     }
 
     fn try_open_notebook(&mut self, nb_id: String, target_page: Option<(String, usize)>) {
@@ -608,6 +617,7 @@ impl OmninotesApp {
         if ctrl && ctx.input(|i| i.key_pressed(Key::K)) {
             self.cmd_palette.is_open = !self.cmd_palette.is_open;
             self.cmd_palette.query.clear();
+            self.cmd_palette.selected_idx = 0;
         }
         if ctrl && ctx.input(|i| i.key_pressed(Key::S)) {
             self.save_now(true);
@@ -1277,6 +1287,9 @@ impl OmninotesApp {
                 let next = !self.flashcards_state.is_open;
                 self.close_major_modals();
                 self.flashcards_state.is_open = next;
+                if next {
+                    self.flashcards_state.reset_practice_session();
+                }
             }
             "toggle_ruler" => self.canvas_state.ruler_enabled = !self.canvas_state.ruler_enabled,
             "toggle_zoom_box" => {
@@ -1438,6 +1451,9 @@ impl OmninotesApp {
                 let next = !self.flashcards_state.is_open;
                 self.close_major_modals();
                 self.flashcards_state.is_open = next;
+                if next {
+                    self.flashcards_state.reset_practice_session();
+                }
             }
             ToolbarAction::ToggleLayers => self.show_layers = !self.show_layers,
             ToolbarAction::ToggleTimeLapse => {
@@ -1477,6 +1493,7 @@ impl OmninotesApp {
             ToolbarAction::OpenCommandPalette => {
                 self.cmd_palette.is_open = true;
                 self.cmd_palette.query.clear();
+                self.cmd_palette.selected_idx = 0;
             }
             ToolbarAction::ToggleFocusMode => {
                 self.is_focus_mode = !self.is_focus_mode;
@@ -2388,6 +2405,7 @@ impl eframe::App for OmninotesApp {
                                     self.active_nb_mut().flashcards.extend(cards);
                                     self.close_major_modals();
                                     self.flashcards_state.is_open = true;
+                                    self.flashcards_state.reset_practice_session();
                                     self.mark_dirty();
                                     self.set_toast(format!("Added {count} flashcards to deck"));
                                 }
@@ -2704,10 +2722,12 @@ impl eframe::App for OmninotesApp {
                     let current_page_id = self.active_page().id.clone();
                     if let Some(found) = existing_snaps.iter().find(|s| s.id == snap_id) {
                         if let Ok(mut restored) = serde_json::from_str::<Page>(&found.page_json) {
-                            restored.id = current_page_id;
+                            let before = PageContentState::capture(self.active_page());
+                            restored.id = current_page_id.clone();
                             restored.snapshots = existing_snaps;
                             restored.touch();
                             *self.active_page_mut() = restored;
+                            self.history.push(&current_page_id, before);
                             self.canvas_state.invalidate_stroke_cache();
                             self.sync_default_ink_for_page();
                             self.mark_dirty();

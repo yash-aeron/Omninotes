@@ -540,7 +540,7 @@ pub fn show_editor_header(
                     action = ToolbarAction::GoLibrary;
                 }
 
-                for tab_id in open_tabs.iter().take(5) {
+                for tab_id in open_tabs.iter() {
                     if let Some(nb) = notebooks.iter().find(|n| &n.id == tab_id) {
                         let is_active = tab_id == active_nb_id;
                         let fill = if is_active {

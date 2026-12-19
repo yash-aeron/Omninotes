@@ -1,18 +1,19 @@
 use std::io::Cursor;
 
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use base64::Engine as _;
 use image::imageops::FilterType;
 use image::ImageEncoder;
 use tiny_skia::{
-    Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke as SkiaStroke,
-    Transform,
+    Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Rect as SkiaRect,
+    Stroke as SkiaStroke, Transform,
 };
 
 use crate::engine::ink::build_stroke_ribbon;
 use crate::engine::pdf_render::render_pdf_page_sync;
 use crate::engine::security::MAX_RASTER_DIM;
 use crate::engine::storage::resolve_pdf_path;
-use crate::model::{Page, PaperPattern, PenType};
+use crate::model::{Page, PaperPattern, PenType, StickerKind};
 
 fn premultiply_rgba_pixmap(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
     let mut pm = Pixmap::new(w, h)?;
@@ -42,6 +43,145 @@ fn to_skia_color(rgba: [u8; 4], alpha_mul: f32) -> Color {
         a,
     )
     .unwrap_or(Color::BLACK)
+}
+
+fn font_bytes(mono: bool) -> &'static [u8] {
+    if mono {
+        epaint_default_fonts::HACK_REGULAR
+    } else {
+        epaint_default_fonts::UBUNTU_LIGHT
+    }
+}
+
+fn measure_text_width(text: &str, font_size_px: f32, mono: bool) -> f32 {
+    let Ok(font) = FontRef::try_from_slice(font_bytes(mono)) else {
+        return 0.0;
+    };
+    let scaled = font.as_scaled(PxScale::from(font_size_px.max(4.0)));
+    let mut max_width = 0.0_f32;
+    for line in text.split('\n') {
+        let mut width = 0.0_f32;
+        let mut prev: Option<ab_glyph::GlyphId> = None;
+        for ch in line.chars() {
+            let id = scaled.glyph_id(ch);
+            if let Some(prev_id) = prev {
+                width += scaled.kern(prev_id, id);
+            }
+            width += scaled.h_advance(id);
+            prev = Some(id);
+        }
+        max_width = max_width.max(width);
+    }
+    max_width
+}
+
+/// Draw text directly onto a premultiplied RGBA pixmap using an embedded font.
+#[allow(clippy::too_many_arguments)]
+fn draw_text_skia(
+    pixmap: &mut Pixmap,
+    text: &str,
+    x: f32,
+    y: f32,
+    font_size_px: f32,
+    color: Color,
+    mono: bool,
+) {
+    if text.is_empty() || color.alpha() <= 0.0 {
+        return;
+    }
+    let Ok(font) = FontRef::try_from_slice(font_bytes(mono)) else {
+        return;
+    };
+    let scale = PxScale::from(font_size_px.max(4.0));
+    let scaled = font.as_scaled(scale);
+    let ascent = scaled.ascent();
+    let line_height = (scaled.height() + scaled.line_gap()).max(font_size_px * 0.9);
+    let pm_w = pixmap.width() as i32;
+    let pm_h = pixmap.height() as i32;
+    let mut baseline = y + ascent;
+    for line in text.split('\n') {
+        let mut caret = x;
+        let mut prev: Option<ab_glyph::GlyphId> = None;
+        for ch in line.chars() {
+            if ch == '\t' {
+                caret += scaled.h_advance(scaled.glyph_id(' ')) * 4.0;
+                prev = None;
+                continue;
+            }
+            let id = scaled.glyph_id(ch);
+            if let Some(prev_id) = prev {
+                caret += scaled.kern(prev_id, id);
+            }
+            let glyph = id.with_scale_and_position(scale, ab_glyph::point(caret, baseline));
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let data = pixmap.data_mut();
+                outlined.draw(|gx, gy, coverage| {
+                    if coverage <= 0.0 {
+                        return;
+                    }
+                    let px = bounds.min.x as i32 + gx as i32;
+                    let py = bounds.min.y as i32 + gy as i32;
+                    if px < 0 || py < 0 || px >= pm_w || py >= pm_h {
+                        return;
+                    }
+                    let idx = ((py * pm_w + px) * 4) as usize;
+                    let sa = (coverage * color.alpha()).clamp(0.0, 1.0);
+                    let inv = 1.0 - sa;
+                    let dr = data[idx] as f32 / 255.0;
+                    let dg = data[idx + 1] as f32 / 255.0;
+                    let db = data[idx + 2] as f32 / 255.0;
+                    let da = data[idx + 3] as f32 / 255.0;
+                    let out_a = sa + da * inv;
+                    let out_r = color.red() * sa + dr * inv;
+                    let out_g = color.green() * sa + dg * inv;
+                    let out_b = color.blue() * sa + db * inv;
+                    data[idx] = (out_r * 255.0).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 1] = (out_g * 255.0).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 2] = (out_b * 255.0).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                });
+            }
+            caret += scaled.h_advance(id);
+            prev = Some(id);
+        }
+        baseline += line_height;
+    }
+}
+
+fn fill_rect_skia(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    let Some(rect) = SkiaRect::from_xywh(x, y, w.max(1.0), h.max(1.0)) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    paint.anti_alias = true;
+    pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+}
+
+fn sticker_colors(kind: StickerKind) -> ([u8; 4], [u8; 4]) {
+    match kind {
+        StickerKind::StickyNoteYellow => ([254, 240, 138, 255], [30, 41, 59, 255]),
+        StickerKind::StickyNoteBlue => ([191, 219, 254, 255], [15, 23, 42, 255]),
+        StickerKind::StickyNotePink => ([251, 207, 232, 255], [30, 27, 46, 255]),
+        StickerKind::StickyNoteMint => ([167, 243, 208, 255], [15, 41, 30, 255]),
+        StickerKind::BadgeImportant => ([175, 48, 41, 255], [255, 255, 255, 255]),
+        StickerKind::BadgeTodo => ([188, 82, 21, 255], [255, 255, 255, 255]),
+        StickerKind::BadgeExam => ([173, 131, 1, 255], [0, 0, 0, 255]),
+        StickerKind::BadgeIdea => ([102, 128, 11, 255], [255, 255, 255, 255]),
+        StickerKind::CheckBox => ([241, 245, 249, 255], [15, 23, 42, 255]),
+        StickerKind::Star => ([250, 204, 21, 255], [120, 53, 15, 255]),
+        StickerKind::CalloutArrow => ([99, 102, 241, 255], [255, 255, 255, 255]),
+    }
+}
+
+fn sticker_text(kind: StickerKind, text: &str, checked: bool) -> String {
+    match kind {
+        StickerKind::CheckBox => format!("[{}] {text}", if checked { "x" } else { " " }),
+        _ if kind.is_editable() => text.to_string(),
+        StickerKind::Star => "*".to_string(),
+        _ => kind.label().to_string(),
+    }
 }
 
 fn draw_line_skia(
@@ -276,6 +416,138 @@ pub fn render_page_to_png(page: &Page, scale: f32) -> Result<Vec<u8>, String> {
         }
     }
 
+    let visible_layer_ids: std::collections::HashSet<&str> = page
+        .layers
+        .iter()
+        .filter(|l| l.visible)
+        .map(|l| l.id.as_str())
+        .collect();
+
+    // Study tape strips on visible layers
+    for tape in &page.tape_strips {
+        if !visible_layer_ids.contains(tape.layer_id.as_str()) {
+            continue;
+        }
+        let sx = tape.x * scale;
+        let sy = tape.y * scale;
+        let sw = tape.width * scale;
+        let sh = tape.height * scale;
+        if tape.revealed {
+            fill_rect_skia(
+                &mut pixmap,
+                sx,
+                sy,
+                sw,
+                sh,
+                to_skia_color(tape.color, 32.0 / 255.0),
+            );
+        } else {
+            fill_rect_skia(
+                &mut pixmap,
+                sx,
+                sy,
+                sw,
+                sh,
+                to_skia_color(tape.color, 242.0 / 255.0),
+            );
+            let label = "TAPE (Click to Reveal)";
+            let fs = (10.5 * scale).clamp(8.5, 12.0);
+            let tw = measure_text_width(label, fs, false);
+            let tx = sx + (sw - tw) / 2.0;
+            let ty = sy + (sh - fs) / 2.0;
+            draw_text_skia(
+                &mut pixmap,
+                label,
+                tx,
+                ty,
+                fs,
+                to_skia_color([255, 255, 255, 255], 1.0),
+                false,
+            );
+        }
+    }
+
+    // Stickers and sticky notes on visible layers
+    for st in &page.stickers {
+        if !visible_layer_ids.contains(st.layer_id.as_str()) {
+            continue;
+        }
+        let (bg, fg) = sticker_colors(st.kind);
+        let sx = st.x * scale;
+        let sy = st.y * scale;
+        let sw = st.width * scale;
+        let sh = st.height * scale;
+        fill_rect_skia(&mut pixmap, sx, sy, sw, sh, to_skia_color(bg, 1.0));
+        let label = sticker_text(st.kind, &st.text, st.checked);
+        if !label.is_empty() {
+            let fs = (12.5 * scale).clamp(9.0, 16.0);
+            let line_count = label.split('\n').count().max(1) as f32;
+            let ty = sy + ((sh - line_count * fs * 1.25) / 2.0).max(2.0);
+            draw_text_skia(
+                &mut pixmap,
+                &label,
+                sx + 8.0 * scale,
+                ty,
+                fs,
+                to_skia_color(fg, 1.0),
+                false,
+            );
+        }
+    }
+
+    // Typed notes on visible layers
+    for tb in page
+        .text_blocks
+        .iter()
+        .filter(|tb| visible_layer_ids.contains(tb.layer_id.as_str()))
+    {
+        draw_text_skia(
+            &mut pixmap,
+            &tb.text,
+            tb.x * scale,
+            tb.y * scale,
+            tb.font_size * scale,
+            to_skia_color(tb.color, 1.0),
+            false,
+        );
+    }
+
+    // Code blocks on visible layers
+    for cb in page
+        .code_blocks
+        .iter()
+        .filter(|cb| visible_layer_ids.contains(cb.layer_id.as_str()))
+    {
+        fill_rect_skia(
+            &mut pixmap,
+            cb.x * scale,
+            cb.y * scale,
+            cb.width * scale,
+            cb.height * scale,
+            to_skia_color([15, 23, 42, 255], 1.0),
+        );
+        if !cb.language.is_empty() {
+            draw_text_skia(
+                &mut pixmap,
+                &cb.language,
+                (cb.x + 8.0) * scale,
+                (cb.y + 4.0) * scale,
+                10.0 * scale,
+                to_skia_color([129, 140, 248, 255], 1.0),
+                true,
+            );
+        }
+        draw_text_skia(
+            &mut pixmap,
+            &cb.code,
+            (cb.x + 8.0) * scale,
+            (cb.y + 18.0) * scale,
+            11.0 * scale,
+            to_skia_color([226, 232, 240, 255], 1.0),
+            true,
+        );
+    }
+
     let mut png_bytes = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new(Cursor::new(&mut png_bytes));
     encoder
@@ -341,5 +613,66 @@ mod tests {
         // Scaled position is center of (50..150, 50..150) => (100, 100)
         let px = decoded.get_pixel(100, 100).0;
         assert!(px[1] > 140 && px[0] < 60, "Expected green image pixel, got {px:?}");
+    }
+
+    #[test]
+    fn renders_text_blocks_stickers_and_code_into_png() {
+        use crate::model::{CodeBlock, StickerElement, TextBlock};
+        let mut page = Page::new("Text Raster Test", PaperPattern::Blank, PaperTheme::White);
+        page.text_blocks.push(TextBlock {
+            id: "t1".into(),
+            layer_id: "layer-2".into(),
+            x: 60.0,
+            y: 60.0,
+            width: 300.0,
+            height: 60.0,
+            text: "HELLO".into(),
+            font_size: 32.0,
+            color: [10, 10, 10, 255],
+        });
+        page.code_blocks.push(CodeBlock {
+            id: "c1".into(),
+            layer_id: "layer-2".into(),
+            x: 60.0,
+            y: 200.0,
+            width: 320.0,
+            height: 120.0,
+            language: "rust".into(),
+            code: "let x = 1;".into(),
+        });
+        page.stickers.push(StickerElement {
+            id: "s1".into(),
+            layer_id: "layer-2".into(),
+            x: 420.0,
+            y: 60.0,
+            width: 190.0,
+            height: 140.0,
+            kind: StickerKind::StickyNoteYellow,
+            text: "NOTE".into(),
+            checked: false,
+        });
+
+        let png = render_page_to_png(&page, 1.0).expect("PNG render with text");
+        let decoded = image::load_from_memory(&png).expect("decode output png").to_rgba8();
+
+        let mut dark_text_px = 0usize;
+        for y in 55..110 {
+            for x in 55..260 {
+                let px = decoded.get_pixel(x, y).0;
+                if px[0] < 120 && px[1] < 120 && px[2] < 120 {
+                    dark_text_px += 1;
+                }
+            }
+        }
+        assert!(dark_text_px > 40, "Expected rendered text glyph pixels, got {dark_text_px}");
+
+        let code_bg = decoded.get_pixel(70, 210).0;
+        assert!(code_bg[0] < 40 && code_bg[2] < 70, "Expected dark code block, got {code_bg:?}");
+
+        let sticky = decoded.get_pixel(500, 100).0;
+        assert!(
+            sticky[0] > 240 && sticky[1] > 220 && sticky[2] < 180,
+            "Expected yellow sticky note, got {sticky:?}"
+        );
     }
 }

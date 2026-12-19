@@ -80,6 +80,9 @@ pub fn show_command_palette(
                     .hint_text("Type a command (e.g., Export PDF, Cornell, AI, Lasso)...")
                     .desired_width(f32::INFINITY),
             );
+            if resp.changed() {
+                state.selected_idx = 0;
+            }
             resp.request_focus();
             ui.separator();
 

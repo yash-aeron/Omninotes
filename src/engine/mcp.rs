@@ -738,16 +738,16 @@ impl<'a> MathParser<'a> {
     }
 
     fn parse_term(&mut self) -> Result<f64, String> {
-        let mut lhs = self.parse_power()?;
+        let mut lhs = self.parse_unary()?;
         while let Some(tok) = self.peek() {
             match tok {
                 Tok::Star => {
                     self.pos += 1;
-                    lhs *= self.parse_power()?;
+                    lhs *= self.parse_unary()?;
                 }
                 Tok::Slash => {
                     self.pos += 1;
-                    let rhs = self.parse_power()?;
+                    let rhs = self.parse_unary()?;
                     if rhs.abs() < 1e-15 {
                         return Err("Division by zero".into());
                     }
@@ -755,7 +755,7 @@ impl<'a> MathParser<'a> {
                 }
                 Tok::Percent => {
                     self.pos += 1;
-                    let rhs = self.parse_power()?;
+                    let rhs = self.parse_unary()?;
                     lhs %= rhs;
                 }
                 _ => break,
@@ -765,10 +765,12 @@ impl<'a> MathParser<'a> {
     }
 
     fn parse_power(&mut self) -> Result<f64, String> {
-        let base = self.parse_unary()?;
+        let base = self.parse_primary()?;
         if matches!(self.peek(), Some(Tok::Caret)) {
             self.pos += 1;
-            let exp = self.parse_power()?;
+            // Exponent may carry a unary sign (`2^-3`) and binds tighter than
+            // unary minus on the base, so `-2^2 == -(2^2) == -4`.
+            let exp = self.parse_unary()?;
             Ok(base.powf(exp))
         } else {
             Ok(base)
@@ -786,7 +788,7 @@ impl<'a> MathParser<'a> {
                 self.pos += 1;
                 Ok(-self.parse_unary()?)
             }
-            _ => self.parse_primary(),
+            _ => self.parse_power(),
         };
         self.exit();
         res
@@ -845,6 +847,10 @@ mod tests {
     fn math_parser_evaluates_expressions_safely() {
         assert!((eval_math("(12 * 8 + sqrt(144)) / 3").unwrap() - 36.0).abs() < 1e-9);
         assert!((eval_math("2 ^ 10").unwrap() - 1024.0).abs() < 1e-9);
+        assert!((eval_math("-2 ^ 2").unwrap() + 4.0).abs() < 1e-9);
+        assert!((eval_math("(-2) ^ 2").unwrap() - 4.0).abs() < 1e-9);
+        assert!((eval_math("2 ^ -2 ^ 2").unwrap() - 0.0625).abs() < 1e-9);
+        assert!((eval_math("2 ^ 3 ^ 2").unwrap() - 512.0).abs() < 1e-9);
         assert!(eval_math("10 / 0").is_err());
         assert!(eval_math("unknown_fn(5)").is_err());
 

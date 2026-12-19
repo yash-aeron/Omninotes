@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use directories::ProjectDirs;
 use uuid::Uuid;
@@ -58,12 +58,15 @@ pub fn store_pdf_copy(src: &Path) -> Result<String, String> {
 
 /// Safely resolve a stored PDF filename inside `pdf_storage_dir()` (rejects traversal/separators).
 pub fn resolve_pdf_path(pdf_file: &str) -> Option<PathBuf> {
-    if pdf_file.is_empty()
-        || pdf_file.contains('/')
-        || pdf_file.contains('\\')
-        || pdf_file.contains("..")
-    {
+    if pdf_file.is_empty() {
         return None;
+    }
+    // Require a single plain file name component. This also rejects Windows
+    // drive-relative paths such as `C:secret.pdf`, roots, and `.`/`..`.
+    let mut components = Path::new(pdf_file).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return None,
     }
     let path = pdf_storage_dir().join(pdf_file);
     if path.is_file() {
@@ -184,5 +187,16 @@ mod tests {
         assert!(!fallback.notebooks.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_pdf_path_rejects_non_plain_filenames() {
+        assert!(resolve_pdf_path("").is_none());
+        assert!(resolve_pdf_path("..").is_none());
+        assert!(resolve_pdf_path("../secret.pdf").is_none());
+        assert!(resolve_pdf_path("nested/secret.pdf").is_none());
+        assert!(resolve_pdf_path("nested\\secret.pdf").is_none());
+        assert!(resolve_pdf_path("C:secret.pdf").is_none());
+        assert!(resolve_pdf_path("/secret.pdf").is_none());
     }
 }
