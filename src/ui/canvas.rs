@@ -9,8 +9,8 @@ use eframe::egui::{
 use uuid::Uuid;
 
 use crate::engine::ink::{
-    build_stroke_ribbon, erase_stroke_segments, is_point_near_stroke, ribbon_to_egui_mesh,
-    stroke_color_with_opacity, StrokeRibbon,
+    build_stroke_ribbon, erase_stroke_segments, is_point_near_stroke, polylines_intersect_or_near,
+    ribbon_to_egui_mesh, stroke_color_with_opacity, StrokeRibbon,
 };
 use crate::engine::lasso::{
     delete_selection, duplicate_selection, normalize_strokes_for_element, recolor_selection,
@@ -20,6 +20,7 @@ use crate::engine::lasso::{
 use crate::engine::pdf_render::{PdfRenderWorker, RenderedPdfPage};
 use crate::engine::shapes::{
     generate_shape_points, is_scribble_erase, recognize_shape_for_hold,
+    scale_points_about_center, snap_line_axis,
 };
 use crate::history::{PageContentState, PageHistory};
 use crate::model::{
@@ -45,6 +46,9 @@ pub struct CanvasUiState {
     pub draw_hold_since: Instant,
     pub draw_hold_snapped: Option<ShapeKind>,
     pub draw_hold_origin: Option<Point>,
+    pub draw_hold_snap_pos: Point,
+    pub draw_hold_center: Point,
+    pub draw_hold_base_points: Vec<Point>,
     pub is_erasing: bool,
     pub eraser_before: Option<PageContentState>,
     pub eraser_changed: bool,
@@ -109,6 +113,9 @@ impl Default for CanvasUiState {
             draw_hold_since: now,
             draw_hold_snapped: None,
             draw_hold_origin: None,
+            draw_hold_snap_pos: Point::new(0.0, 0.0, 0.5, 0),
+            draw_hold_center: Point::new(0.0, 0.0, 0.5, 0),
+            draw_hold_base_points: Vec::new(),
             is_erasing: false,
             eraser_before: None,
             eraser_changed: false,
@@ -296,9 +303,10 @@ fn ensure_image_texture(
 fn compute_velocity_pressure(prev: Option<Point>, x: f32, y: f32, time_ms: u64) -> f32 {
     if let Some(p) = prev {
         let dist = ((x - p.x).powi(2) + (y - p.y).powi(2)).sqrt();
-        let dt = (time_ms.saturating_sub(p.time_ms)).max(4) as f32;
+        let dt = (time_ms.saturating_sub(p.time_ms)).max(8) as f32;
         let speed = dist / dt;
-        (0.82 - speed * 0.14).clamp(0.28, 0.92)
+        let raw = (0.80 - speed * 0.12).clamp(0.32, 0.90);
+        (p.pressure * 0.72 + raw * 0.28).clamp(0.28, 0.92)
     } else {
         0.55
     }
@@ -1563,8 +1571,13 @@ pub fn show_stylus_canvas(
                                     state.zoom_box_points.push(Point::new(lx, ly, 0.6, t_ms));
                                 } else if state.zoom_box_drawing && mag_resp.dragged() {
                                     let prev = state.zoom_box_points.last().copied();
-                                    let p = compute_velocity_pressure(prev, lx, ly, t_ms);
-                                    state.zoom_box_points.push(Point::new(lx, ly, p, t_ms));
+                                    let should_push = prev
+                                        .map(|p| ((lx - p.x).powi(2) + (ly - p.y).powi(2)).sqrt() >= 1.0)
+                                        .unwrap_or(true);
+                                    if should_push {
+                                        let p = compute_velocity_pressure(prev, lx, ly, t_ms);
+                                        state.zoom_box_points.push(Point::new(lx, ly, p, t_ms));
+                                    }
                                 }
                             }
                             if state.zoom_box_drawing && ctx.input(|i| i.pointer.primary_released()) {
@@ -1722,6 +1735,9 @@ pub fn show_stylus_canvas(
                                 state.draw_hold_since = Instant::now();
                                 state.draw_hold_snapped = None;
                                 state.draw_hold_origin = Some(pt);
+                                state.draw_hold_snap_pos = pt;
+                                state.draw_hold_center = pt;
+                                state.draw_hold_base_points.clear();
                             }
                             PenType::Eraser => {
                                 state.is_erasing = true;
@@ -1813,11 +1829,36 @@ pub fn show_stylus_canvas(
                     if state.is_drawing {
                         let cur_pt = Point::new(lx, ly, 0.6, t_ms);
                         if let Some(kind) = state.draw_hold_snapped {
-                            // Goodnotes Draw & Hold live shape adjustment while holding down
-                            let anchor = state
-                                .draw_hold_origin
-                                .unwrap_or_else(|| state.active_points.first().copied().unwrap_or(cur_pt));
-                            state.active_points = generate_shape_points(kind, anchor, cur_pt);
+                            // GoodNotes Draw & Hold live adjustment: keep snapped shape rock-solid while stationary,
+                            // scale closed shapes smoothly about their center (or extend lines when dragged).
+                            let drag_from_snap = ((cur_pt.x - state.draw_hold_snap_pos.x).powi(2)
+                                + (cur_pt.y - state.draw_hold_snap_pos.y).powi(2))
+                            .sqrt();
+                            if kind == ShapeKind::Line {
+                                if drag_from_snap > 4.0 {
+                                    let anchor = state
+                                        .draw_hold_origin
+                                        .unwrap_or_else(|| state.active_points.first().copied().unwrap_or(cur_pt));
+                                    let target = snap_line_axis(anchor, cur_pt);
+                                    state.active_points = generate_shape_points(ShapeKind::Line, anchor, target);
+                                }
+                            } else if drag_from_snap <= 6.0 {
+                                state.active_points = state.draw_hold_base_points.clone();
+                            } else {
+                                let base_r = ((state.draw_hold_snap_pos.x - state.draw_hold_center.x).powi(2)
+                                    + (state.draw_hold_snap_pos.y - state.draw_hold_center.y).powi(2))
+                                .sqrt()
+                                .max(16.0);
+                                let cur_r = ((cur_pt.x - state.draw_hold_center.x).powi(2)
+                                    + (cur_pt.y - state.draw_hold_center.y).powi(2))
+                                .sqrt();
+                                let ratio = (cur_r / base_r).clamp(0.3, 3.5);
+                                state.active_points = scale_points_about_center(
+                                    &state.draw_hold_base_points,
+                                    state.draw_hold_center,
+                                    ratio,
+                                );
+                            }
                             let tip_rect = Rect::from_center_size(
                                 pos + Vec2::new(0.0, -24.0),
                                 Vec2::new(152.0, 22.0),
@@ -1839,37 +1880,48 @@ pub fn show_stylus_canvas(
                             let moved = ((lx - state.draw_hold_anchor.x).powi(2)
                                 + (ly - state.draw_hold_anchor.y).powi(2))
                             .sqrt();
-                            if moved > 4.5 {
+                            if moved > 8.0 {
                                 state.draw_hold_anchor = cur_pt;
                                 state.draw_hold_since = Instant::now();
                             }
                             let should_push = prev
-                                .map(|p| ((lx - p.x).powi(2) + (ly - p.y).powi(2)).sqrt() >= 1.4)
+                                .map(|p| ((lx - p.x).powi(2) + (ly - p.y).powi(2)).sqrt() >= 1.2)
                                 .unwrap_or(true);
                             if should_push {
                                 let p = compute_velocity_pressure(prev, lx, ly, t_ms);
                                 state.active_points.push(Point::new(lx, ly, p, t_ms));
                             }
-                            if auto_snap_shapes && style.pen_type != PenType::Highlighter {
+                            if auto_snap_shapes {
                                 ctx.request_repaint_after(Duration::from_millis(45));
-                                if state.draw_hold_since.elapsed() >= Duration::from_millis(550)
+                                if state.draw_hold_since.elapsed() >= Duration::from_millis(480)
                                     && state.active_points.len() >= 8
                                 {
                                     if let Some((kind, snapped)) =
                                         recognize_shape_for_hold(&state.active_points)
                                     {
-                                        state.active_points = snapped;
-                                        state.draw_hold_snapped = Some(kind);
-                                        if kind != ShapeKind::Line {
-                                            // Keep top-left corner of bounding box as shape anchor for resizing
+                                        if style.pen_type != PenType::Highlighter
+                                            || kind == ShapeKind::Line
+                                        {
                                             let mut min_x = f32::INFINITY;
                                             let mut min_y = f32::INFINITY;
-                                            for p in &state.active_points {
+                                            let mut max_x = f32::NEG_INFINITY;
+                                            let mut max_y = f32::NEG_INFINITY;
+                                            for p in &snapped {
                                                 min_x = min_x.min(p.x);
                                                 min_y = min_y.min(p.y);
+                                                max_x = max_x.max(p.x);
+                                                max_y = max_y.max(p.y);
                                             }
-                                            state.draw_hold_origin =
-                                                Some(Point::new(min_x, min_y, 0.6, t_ms));
+                                            state.draw_hold_center = Point::new(
+                                                (min_x + max_x) * 0.5,
+                                                (min_y + max_y) * 0.5,
+                                                0.6,
+                                                t_ms,
+                                            );
+                                            state.draw_hold_snap_pos = cur_pt;
+                                            state.draw_hold_base_points = snapped.clone();
+                                            state.active_points = snapped;
+                                            state.draw_hold_snapped = Some(kind);
                                         }
                                     }
                                 }
@@ -1953,11 +2005,12 @@ pub fn show_stylus_canvas(
                 state.is_drawing = false;
                 let was_hold_snapped = state.draw_hold_snapped.take();
                 state.draw_hold_origin = None;
+                state.draw_hold_base_points.clear();
                 if !state.active_points.is_empty() {
                     let before = PageContentState::capture(page);
                     let pts = std::mem::take(&mut state.active_points);
 
-                    // Scribble-to-Erase ONLY fires if it passes the strict zig-zag check AND intersects existing ink!
+                    // Scribble-to-Erase fires if it passes the PCA hysteresis gesture check AND crosses existing ink
                     let mut erased_count = 0usize;
                     if scribble_to_erase
                         && was_hold_snapped.is_none()
@@ -1967,10 +2020,11 @@ pub fn show_stylus_canvas(
                         let active_layer = page.active_layer_id.clone();
                         let touches_any = page.strokes.iter().any(|s| {
                             s.layer_id == active_layer
-                                && pts
-                                    .iter()
-                                    .step_by(2)
-                                    .any(|pt| is_point_near_stroke(pt.x, pt.y, s, 12.0))
+                                && polylines_intersect_or_near(
+                                    &pts,
+                                    &s.points,
+                                    10.0 + s.style.size * 0.45,
+                                )
                         });
                         if touches_any {
                             let before_len = page.strokes.len();
@@ -1978,27 +2032,26 @@ pub fn show_stylus_canvas(
                                 if s.layer_id != active_layer {
                                     return true;
                                 }
-                                !pts.iter()
-                                    .step_by(2)
-                                    .any(|pt| is_point_near_stroke(pt.x, pt.y, s, 12.0))
+                                !polylines_intersect_or_near(
+                                    &pts,
+                                    &s.points,
+                                    10.0 + s.style.size * 0.45,
+                                )
                             });
                             erased_count = before_len.saturating_sub(page.strokes.len());
                         }
                     }
 
                     if erased_count > 0 {
+                        state.invalidate_stroke_cache();
                         page.touch();
                         history.push(&page.id, before);
                         event = CanvasEvent::Toast(format!(
                             "Scribble erased {erased_count} stroke(s)"
                         ));
                     } else {
-                        let mut stroke_style = style.clone();
-                        if was_hold_snapped.is_some() {
-                            stroke_style.pen_type = PenType::Ballpoint;
-                        }
                         page.strokes
-                            .push(Stroke::new(page.active_layer_id.clone(), pts, stroke_style));
+                            .push(Stroke::new(page.active_layer_id.clone(), pts, style.clone()));
                         page.touch();
                         history.push(&page.id, before);
                         event = match was_hold_snapped {
