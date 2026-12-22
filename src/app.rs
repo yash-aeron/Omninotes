@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -94,6 +94,8 @@ pub struct OmninotesApp {
     screen: AppScreen,
     history: PageHistory,
     style: StrokeStyle,
+    last_ink_pen: PenType,
+    tool_sizes: HashMap<PenType, f32>,
     shape_kind: ShapeKind,
     show_sidebar: bool,
     show_pages_panel: bool,
@@ -162,6 +164,8 @@ impl OmninotesApp {
             screen: AppScreen::Library,
             history: PageHistory::default(),
             style: StrokeStyle::default(),
+            last_ink_pen: PenType::Fountain,
+            tool_sizes: HashMap::new(),
             shape_kind: ShapeKind::Rectangle,
             show_sidebar: false,
             show_pages_panel: false,
@@ -791,12 +795,32 @@ impl OmninotesApp {
     }
 
     fn select_tool(&mut self, pen: PenType) {
-        self.style.pen_type = pen;
-        if pen.is_ink_tool() || pen == PenType::Eraser {
-            self.style.size = pen.default_size();
-        }
+        apply_tool_selection(
+            &mut self.style,
+            &mut self.last_ink_pen,
+            &mut self.tool_sizes,
+            pen,
+        );
+        self.toolbar_state.last_ink_pen = self.last_ink_pen;
         if pen != PenType::Lasso {
             self.canvas_state.selection.clear();
+        }
+    }
+
+    fn zoom_ink_style(&self) -> StrokeStyle {
+        if self.style.pen_type.is_ink_tool() {
+            self.style.clone()
+        } else {
+            StrokeStyle {
+                pen_type: self.last_ink_pen,
+                color: self.style.color,
+                size: self
+                    .tool_sizes
+                    .get(&self.last_ink_pen)
+                    .copied()
+                    .unwrap_or_else(|| self.last_ink_pen.default_size()),
+                opacity: self.style.opacity,
+            }
         }
     }
 
@@ -1833,6 +1857,7 @@ impl eframe::App for OmninotesApp {
                 let mut overlay_hovered = false;
 
                 if !self.is_focus_mode {
+                    self.toolbar_state.last_ink_pen = self.last_ink_pen;
                     let (mut page_title, page_pattern, page_theme) = {
                         let p = self.active_page();
                         (p.title.clone(), p.pattern, p.theme)
@@ -2610,6 +2635,7 @@ impl eframe::App for OmninotesApp {
                             None
                         };
 
+                        let zoom_ink_style = self.zoom_ink_style();
                         let nb_idx = self.active_nb_index();
                         let ev = {
                             let sec = self.workspace.notebooks[nb_idx].active_section_mut();
@@ -2619,6 +2645,7 @@ impl eframe::App for OmninotesApp {
                                 ui,
                                 &mut sec.pages[p_idx],
                                 &self.style,
+                                &zoom_ink_style,
                                 self.shape_kind,
                                 view_mode,
                                 auto_snap,
@@ -2943,5 +2970,91 @@ impl eframe::App for OmninotesApp {
     fn on_exit(&mut self) {
         self.llama_server.stop();
         let _ = save_workspace(&self.workspace);
+    }
+}
+
+fn apply_tool_selection(
+    style: &mut StrokeStyle,
+    last_ink_pen: &mut PenType,
+    tool_sizes: &mut HashMap<PenType, f32>,
+    next_pen: PenType,
+) {
+    if style.pen_type.is_ink_tool()
+        || style.pen_type == PenType::Eraser
+        || style.pen_type == PenType::Shape
+    {
+        tool_sizes.insert(style.pen_type, style.size);
+    }
+    style.pen_type = next_pen;
+    if next_pen.is_ink_tool() {
+        *last_ink_pen = next_pen;
+    }
+    if next_pen.is_ink_tool() || next_pen == PenType::Eraser {
+        style.size = tool_sizes
+            .get(&next_pen)
+            .copied()
+            .unwrap_or_else(|| next_pen.default_size());
+    } else if next_pen == PenType::Shape {
+        style.size = tool_sizes
+            .get(&PenType::Shape)
+            .copied()
+            .unwrap_or_else(|| tool_sizes.get(last_ink_pen).copied().unwrap_or(3.5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_selection_preserves_last_ink_pen_and_per_tool_sizes() {
+        let mut style = StrokeStyle::default();
+        let mut last_ink_pen = PenType::Fountain;
+        let mut tool_sizes = HashMap::new();
+
+        apply_tool_selection(&mut style, &mut last_ink_pen, &mut tool_sizes, PenType::Ballpoint);
+        style.size = 5.5;
+        apply_tool_selection(&mut style, &mut last_ink_pen, &mut tool_sizes, PenType::Eraser);
+        assert_eq!(last_ink_pen, PenType::Ballpoint);
+        assert_eq!(style.size, PenType::Eraser.default_size());
+        style.size = 30.0;
+
+        let restore_pen = last_ink_pen;
+        apply_tool_selection(&mut style, &mut last_ink_pen, &mut tool_sizes, restore_pen);
+        assert_eq!(style.pen_type, PenType::Ballpoint);
+        assert_eq!(style.size, 5.5);
+
+        apply_tool_selection(&mut style, &mut last_ink_pen, &mut tool_sizes, PenType::Eraser);
+        assert_eq!(style.size, 30.0);
+
+        apply_tool_selection(&mut style, &mut last_ink_pen, &mut tool_sizes, PenType::Shape);
+        assert_eq!(style.size, 5.5);
+    }
+
+    #[test]
+    fn shape_after_eraser_uses_normal_stroke_width() {
+        let mut style = StrokeStyle::default();
+        let mut last_ink_pen = PenType::Fountain;
+        let mut tool_sizes = HashMap::new();
+
+        apply_tool_selection(&mut style, &mut last_ink_pen, &mut tool_sizes, PenType::Eraser);
+        style.size = 30.0;
+        apply_tool_selection(&mut style, &mut last_ink_pen, &mut tool_sizes, PenType::Shape);
+        assert_eq!(style.pen_type, PenType::Shape);
+        assert!((style.size - 3.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn tool_selection_updates_last_ink_pen_without_header_render() {
+        let mut style = StrokeStyle::default();
+        let mut last_ink_pen = PenType::Fountain;
+        let mut tool_sizes = HashMap::new();
+
+        apply_tool_selection(&mut style, &mut last_ink_pen, &mut tool_sizes, PenType::Brush);
+        assert_eq!(last_ink_pen, PenType::Brush);
+        apply_tool_selection(&mut style, &mut last_ink_pen, &mut tool_sizes, PenType::Highlighter);
+        assert_eq!(last_ink_pen, PenType::Highlighter);
+        apply_tool_selection(&mut style, &mut last_ink_pen, &mut tool_sizes, PenType::Eraser);
+        assert_eq!(last_ink_pen, PenType::Highlighter);
     }
 }

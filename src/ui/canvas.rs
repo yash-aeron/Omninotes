@@ -360,6 +360,7 @@ pub fn show_stylus_canvas(
     ui: &mut egui::Ui,
     page: &mut Page,
     style: &StrokeStyle,
+    zoom_ink_style: &StrokeStyle,
     shape_kind: ShapeKind,
     view_mode: ViewMode,
     auto_snap_shapes: bool,
@@ -1550,8 +1551,8 @@ pub fn show_stylus_canvas(
                         }
 
                         if !state.zoom_box_points.is_empty() {
-                            let ribbon = build_stroke_ribbon(&state.zoom_box_points, style);
-                            let col = stroke_color_with_opacity(style, 1.0);
+                            let ribbon = build_stroke_ribbon(&state.zoom_box_points, zoom_ink_style);
+                            let col = stroke_color_with_opacity(zoom_ink_style, 1.0);
                             let mesh = ribbon_to_egui_mesh(&ribbon, col, mag_origin, mag_scale);
                             if !mesh.indices.is_empty() {
                                 mag_painter.add(Shape::mesh(mesh));
@@ -1589,14 +1590,10 @@ pub fn show_stylus_canvas(
                                 if !state.zoom_box_points.is_empty() {
                                     let before = PageContentState::capture(page);
                                     let pts = std::mem::take(&mut state.zoom_box_points);
-                                    let mut draw_style = style.clone();
-                                    if !draw_style.pen_type.is_ink_tool() {
-                                        draw_style.pen_type = PenType::Fountain;
-                                    }
                                     page.strokes.push(Stroke::new(
                                         page.active_layer_id.clone(),
                                         pts,
-                                        draw_style,
+                                        zoom_ink_style.clone(),
                                     ));
                                     page.touch();
                                     history.push(&page.id, before);
@@ -2080,8 +2077,14 @@ pub fn show_stylus_canvas(
                 if dist > 8.0 {
                     let before = PageContentState::capture(page);
                     let pts = generate_shape_points(shape_kind, a, b);
+                    let shape_style = StrokeStyle {
+                        pen_type: PenType::Ballpoint,
+                        color: style.color,
+                        size: style.size,
+                        opacity: style.opacity,
+                    };
                     page.strokes
-                        .push(Stroke::new(page.active_layer_id.clone(), pts, style.clone()));
+                        .push(Stroke::new(page.active_layer_id.clone(), pts, shape_style));
                     page.touch();
                     history.push(&page.id, before);
                     event = CanvasEvent::Mutated;

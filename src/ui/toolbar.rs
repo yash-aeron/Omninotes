@@ -726,7 +726,12 @@ pub fn show_editor_header(
                 ui.painter()
                     .rect_filled(pill_rect, CornerRadius::same(7), accent_soft_for(ui_theme));
 
-                let pen_icon = if style.pen_type == PenType::Highlighter {
+                let effective_ink_pen = if style.pen_type.is_ink_tool() {
+                    style.pen_type
+                } else {
+                    state.last_ink_pen
+                };
+                let pen_icon = if effective_ink_pen == PenType::Highlighter {
                     ToolIcon::Highlighter
                 } else {
                     ToolIcon::Pen
@@ -941,6 +946,7 @@ pub fn show_editor_header(
                                         .clicked()
                                         {
                                             let saved_col = style.color;
+                                            state.last_ink_pen = pen;
                                             action = ToolbarAction::SelectTool(pen);
                                             style.color = saved_col;
                                         }
