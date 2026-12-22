@@ -70,6 +70,7 @@ pub struct CanvasUiState {
     pub lasso_resize_start_size: Vec2,
     pub lasso_resize_snapshot: Option<PageContentState>,
     pub tb_measured_heights: HashMap<String, f32>,
+    pub block_drag_before: Option<PageContentState>,
     pub pending_focus_text_id: Option<String>,
     pub pending_focus_code_id: Option<String>,
     pub show_pdf_text: bool,
@@ -137,6 +138,7 @@ impl Default for CanvasUiState {
             lasso_resize_start_size: Vec2::ZERO,
             lasso_resize_snapshot: None,
             tb_measured_heights: HashMap::new(),
+            block_drag_before: None,
             pending_focus_text_id: None,
             pending_focus_code_id: None,
             show_pdf_text: false,
@@ -399,6 +401,8 @@ pub fn show_stylus_canvas(
         state.lasso_resize_corner = None;
         state.lasso_resize_snapshot = None;
         state.pending_focus_text_id = None;
+        state.pending_focus_code_id = None;
+        state.block_drag_before = None;
     }
 
     // Expire laser trail points after 1.6s
@@ -903,6 +907,9 @@ pub fn show_stylus_canvas(
 
     // GoodNotes Stickers & Sticky Notes
     let mut sticker_delete: Option<String> = None;
+    let mut sticker_drag_started: Option<(String, f32, f32)> = None;
+    let mut sticker_drag_stopped = false;
+    let mut sticker_edited = false;
     for st in &mut page.stickers {
         if !visible_layers.contains_key(st.layer_id.as_str()) {
             continue;
@@ -928,10 +935,18 @@ pub fn show_stylus_canvas(
                             let drag = ui
                                 .add(egui::Label::new(egui::RichText::new("::").color(fg)).sense(Sense::drag()))
                                 .on_hover_text("Drag sticker");
+                            let start_xy = (st.x, st.y);
+                            if drag.drag_started() {
+                                sticker_drag_started = Some((st.id.clone(), start_xy.0, start_xy.1));
+                            }
                             if drag.dragged() {
                                 st.x += drag.drag_delta().x / state.zoom;
                                 st.y += drag.drag_delta().y / state.zoom;
+                                sticker_edited = true;
                                 event = CanvasEvent::Mutated;
+                            }
+                            if drag.drag_stopped() {
+                                sticker_drag_stopped = true;
                             }
                             if !st.kind.is_editable() {
                                 ui.label(
@@ -953,6 +968,7 @@ pub fn show_stylus_canvas(
                         if st.kind == StickerKind::CheckBox {
                             ui.horizontal(|ui| {
                                 if ui.checkbox(&mut st.checked, "").changed() {
+                                    sticker_edited = true;
                                     event = CanvasEvent::Mutated;
                                 }
                                 if ui
@@ -964,6 +980,7 @@ pub fn show_stylus_canvas(
                                     )
                                     .changed()
                                 {
+                                    sticker_edited = true;
                                     event = CanvasEvent::Mutated;
                                 }
                             });
@@ -978,11 +995,29 @@ pub fn show_stylus_canvas(
                                 )
                                 .changed()
                         {
+                            sticker_edited = true;
                             event = CanvasEvent::Mutated;
                         }
                     });
             });
         canvas_overlay_rects.push(st_area.response.rect);
+    }
+    if let Some((sid, orig_x, orig_y)) = sticker_drag_started {
+        let mut before = PageContentState::capture(page);
+        if let Some(s) = before.stickers.iter_mut().find(|s| s.id == sid) {
+            s.x = orig_x;
+            s.y = orig_y;
+        }
+        state.block_drag_before = Some(before);
+    }
+    if sticker_edited {
+        page.touch();
+    }
+    if sticker_drag_stopped {
+        if let Some(before) = state.block_drag_before.take() {
+            history.push(&page.id, before);
+            page.touch();
+        }
     }
     if let Some(id) = sticker_delete {
         let before = PageContentState::capture(page);
@@ -1142,6 +1177,9 @@ pub fn show_stylus_canvas(
 
     // Interactive TextBlocks overlay
     let mut tb_delete: Option<String> = None;
+    let mut tb_drag_started: Option<(String, f32, f32)> = None;
+    let mut tb_drag_stopped = false;
+    let mut tb_edited = false;
     for tb in &mut page.text_blocks {
         if !visible_layers.contains_key(tb.layer_id.as_str()) {
             continue;
@@ -1173,10 +1211,18 @@ pub fn show_stylus_canvas(
                                         .sense(Sense::drag()),
                                 )
                                 .on_hover_text("Drag text block");
+                            let start_xy = (tb.x, tb.y);
+                            if drag_resp.drag_started() {
+                                tb_drag_started = Some((tb.id.clone(), start_xy.0, start_xy.1));
+                            }
                             if drag_resp.dragged() {
                                 tb.x += drag_resp.drag_delta().x / state.zoom;
                                 tb.y += drag_resp.drag_delta().y / state.zoom;
+                                tb_edited = true;
                                 event = CanvasEvent::Mutated;
+                            }
+                            if drag_resp.drag_stopped() {
+                                tb_drag_stopped = true;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("x").clicked() {
@@ -1197,6 +1243,7 @@ pub fn show_stylus_canvas(
                             state.pending_focus_text_id = None;
                         }
                         if edit.changed() {
+                            tb_edited = true;
                             event = CanvasEvent::Mutated;
                         }
                     });
@@ -1204,6 +1251,23 @@ pub fn show_stylus_canvas(
         canvas_overlay_rects.push(tb_area_resp.response.rect);
         let local_h = (tb_area_resp.response.rect.height() / state.zoom).clamp(40.0, 800.0);
         state.tb_measured_heights.insert(tb_id_key, local_h);
+    }
+    if let Some((tid, orig_x, orig_y)) = tb_drag_started {
+        let mut before = PageContentState::capture(page);
+        if let Some(t) = before.text_blocks.iter_mut().find(|t| t.id == tid) {
+            t.x = orig_x;
+            t.y = orig_y;
+        }
+        state.block_drag_before = Some(before);
+    }
+    if tb_edited {
+        page.touch();
+    }
+    if tb_drag_stopped {
+        if let Some(before) = state.block_drag_before.take() {
+            history.push(&page.id, before);
+            page.touch();
+        }
     }
     if let Some(id) = tb_delete {
         let before = PageContentState::capture(page);
@@ -1215,6 +1279,9 @@ pub fn show_stylus_canvas(
 
     // Interactive CodeBlocks overlay
     let mut cb_delete: Option<String> = None;
+    let mut cb_drag_started: Option<(String, f32, f32)> = None;
+    let mut cb_drag_stopped = false;
+    let mut cb_edited = false;
     for cb in &mut page.code_blocks {
         if !visible_layers.contains_key(cb.layer_id.as_str()) {
             continue;
@@ -1244,18 +1311,32 @@ pub fn show_stylus_canvas(
                                     .sense(Sense::drag()),
                                 )
                                 .on_hover_text("Drag code block");
+                            let start_xy = (cb.x, cb.y);
+                            if drag_resp.drag_started() {
+                                cb_drag_started = Some((cb.id.clone(), start_xy.0, start_xy.1));
+                            }
                             if drag_resp.dragged() {
                                 let max_x = (page.width - cb.width - 8.0).max(8.0);
                                 let max_y = (page.height - cb.height - 8.0).max(8.0);
                                 cb.x = (cb.x + drag_resp.drag_delta().x / state.zoom).clamp(8.0, max_x);
                                 cb.y = (cb.y + drag_resp.drag_delta().y / state.zoom).clamp(8.0, max_y);
+                                cb_edited = true;
                                 event = CanvasEvent::Mutated;
                             }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut cb.language)
-                                    .desired_width(64.0)
-                                    .text_color(Color32::from_rgb(129, 140, 248)),
-                            );
+                            if drag_resp.drag_stopped() {
+                                cb_drag_stopped = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut cb.language)
+                                        .desired_width(64.0)
+                                        .text_color(Color32::from_rgb(129, 140, 248)),
+                                )
+                                .changed()
+                            {
+                                cb_edited = true;
+                                event = CanvasEvent::Mutated;
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("x").clicked() {
                                     cb_delete = Some(cb.id.clone());
@@ -1274,11 +1355,29 @@ pub fn show_stylus_canvas(
                             state.pending_focus_code_id = None;
                         }
                         if edit.changed() {
+                            cb_edited = true;
                             event = CanvasEvent::Mutated;
                         }
                     });
             });
         canvas_overlay_rects.push(cb_area_resp.response.rect);
+    }
+    if let Some((cid, orig_x, orig_y)) = cb_drag_started {
+        let mut before = PageContentState::capture(page);
+        if let Some(c) = before.code_blocks.iter_mut().find(|c| c.id == cid) {
+            c.x = orig_x;
+            c.y = orig_y;
+        }
+        state.block_drag_before = Some(before);
+    }
+    if cb_edited {
+        page.touch();
+    }
+    if cb_drag_stopped {
+        if let Some(before) = state.block_drag_before.take() {
+            history.push(&page.id, before);
+            page.touch();
+        }
     }
     if let Some(id) = cb_delete {
         let before = PageContentState::capture(page);
@@ -1891,8 +1990,9 @@ pub fn show_stylus_canvas(
                             }
                             PenType::Code => {
                                 let before = PageContentState::capture(page);
+                                let cid = Uuid::new_v4().to_string();
                                 page.code_blocks.push(CodeBlock {
-                                    id: Uuid::new_v4().to_string(),
+                                    id: cid.clone(),
                                     layer_id: page.active_layer_id.clone(),
                                     x: raw_lx,
                                     y: raw_ly,
@@ -1901,6 +2001,7 @@ pub fn show_stylus_canvas(
                                     language: "rust".to_string(),
                                     code: "fn main() {\n    println!(\"Omninotes\");\n}".to_string(),
                                 });
+                                state.pending_focus_code_id = Some(cid);
                                 page.touch();
                                 history.push(&page.id, before);
                                 event = CanvasEvent::Mutated;

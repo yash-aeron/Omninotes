@@ -243,17 +243,19 @@ fn check_models_with_agent(agent: &ureq::Agent, base: &str) -> OllamaResponse {
     }
 
     if !is_openai_compat_url(base_trimmed) {
-        if let Ok(resp) = agent.get(&format!("{base_trimmed}/health")).call() {
-            if let Ok(bytes) = read_bounded_bytes(resp.into_reader(), 16 * 1024) {
-                let s = String::from_utf8_lossy(&bytes);
-                if s.contains("loading model") {
-                    server_loading = true;
+        match agent.get(&format!("{base_trimmed}/health")).call() {
+            Ok(resp) => {
+                if let Ok(bytes) = read_bounded_bytes(resp.into_reader(), 16 * 1024) {
+                    let s = String::from_utf8_lossy(&bytes);
+                    if s.contains("loading model") {
+                        server_loading = true;
+                    }
                 }
             }
-        } else if let Err(ureq::Error::Status(503, _)) =
-            agent.get(&format!("{base_trimmed}/health")).call()
-        {
-            server_loading = true;
+            Err(ureq::Error::Status(503, _)) => {
+                server_loading = true;
+            }
+            Err(_) => {}
         }
     }
 

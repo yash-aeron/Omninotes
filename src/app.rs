@@ -1371,10 +1371,18 @@ impl OmninotesApp {
                     self.workspace.open_notebook_tabs.retain(|t| t != &id);
                     if self.workspace.active_notebook_id == id {
                         let next = self.workspace.open_notebook_tabs[0].clone();
-                        self.workspace.active_notebook_id = next;
-                        self.canvas_state.pan = Vec2::ZERO;
-                        self.canvas_state.invalidate_stroke_cache();
-                        self.sync_default_ink_for_page();
+                        let next_locked = self
+                            .workspace
+                            .notebooks
+                            .iter()
+                            .find(|n| n.id == next)
+                            .is_some_and(|n| {
+                                n.is_locked() && !self.unlocked_notebook_ids.contains(&next)
+                            });
+                        if next_locked {
+                            self.screen = AppScreen::Library;
+                        }
+                        self.try_open_notebook(next, None);
                     }
                     self.mark_dirty();
                 }
@@ -1769,8 +1777,21 @@ impl eframe::App for OmninotesApp {
                     }
                     LibraryAction::DeleteNotebook(id) => {
                         if self.workspace.notebooks.len() > 1 {
+                            if let Some(nb) = self.workspace.notebooks.iter().find(|n| n.id == id) {
+                                let page_ids: Vec<String> = nb
+                                    .sections
+                                    .iter()
+                                    .flat_map(|s| s.pages.iter().map(|p| p.id.clone()))
+                                    .collect();
+                                for pid in page_ids {
+                                    self.history.clear(&pid);
+                                }
+                            }
+                            self.unlocked_notebook_ids.remove(&id);
                             self.workspace.notebooks.retain(|n| n.id != id);
                             self.workspace.ensure_valid();
+                            self.canvas_state.invalidate_stroke_cache();
+                            self.sync_default_ink_for_page();
                             self.mark_dirty();
                         }
                     }
@@ -2073,6 +2094,8 @@ impl eframe::App for OmninotesApp {
                                 };
                                 if let Some(pid) = removed_id {
                                     self.history.clear(&pid);
+                                    self.canvas_state.invalidate_stroke_cache();
+                                    self.sync_default_ink_for_page();
                                     self.mark_dirty();
                                 }
                             }
@@ -2115,6 +2138,8 @@ impl eframe::App for OmninotesApp {
                                         self.history.clear(&pid);
                                     }
                                     self.canvas_state.pan = Vec2::ZERO;
+                                    self.canvas_state.invalidate_stroke_cache();
+                                    self.sync_default_ink_for_page();
                                     self.mark_dirty();
                                     self.set_toast(format!("Deleted {count} selected page(s)"));
                                 }
@@ -2264,6 +2289,8 @@ impl eframe::App for OmninotesApp {
                                         self.history.clear(&pid);
                                     }
                                     self.canvas_state.pan = Vec2::ZERO;
+                                    self.canvas_state.invalidate_stroke_cache();
+                                    self.sync_default_ink_for_page();
                                     self.mark_dirty();
                                 }
                             }
@@ -2536,8 +2563,20 @@ impl eframe::App for OmninotesApp {
                                         self.canvas_state.reset_view();
                                     }
                                     if ui.add(egui::Button::new("+").frame(false)).clicked() {
-                                        self.canvas_state.zoom =
-                                            (self.canvas_state.zoom + 0.1).min(3.5);
+                                        let p = self.active_page();
+                                        let page_size = Vec2::new(p.width, p.height);
+                                        let v_rect = Rect::from_min_size(
+                                            Pos2::ZERO,
+                                            self.canvas_state.last_viewport_size,
+                                        );
+                                        let next_z = self.canvas_state.zoom + 0.1;
+                                        self.canvas_state.zoom_around_screen_pos(
+                                            next_z,
+                                            v_rect.center(),
+                                            v_rect,
+                                            page_size,
+                                            view_mode,
+                                        );
                                     }
                                     ui.label(
                                         RichText::new(format!(
@@ -2547,8 +2586,20 @@ impl eframe::App for OmninotesApp {
                                         .size(11.5),
                                     );
                                     if ui.add(egui::Button::new("-").frame(false)).clicked() {
-                                        self.canvas_state.zoom =
-                                            (self.canvas_state.zoom - 0.1).max(0.25);
+                                        let p = self.active_page();
+                                        let page_size = Vec2::new(p.width, p.height);
+                                        let v_rect = Rect::from_min_size(
+                                            Pos2::ZERO,
+                                            self.canvas_state.last_viewport_size,
+                                        );
+                                        let next_z = self.canvas_state.zoom - 0.1;
+                                        self.canvas_state.zoom_around_screen_pos(
+                                            next_z,
+                                            v_rect.center(),
+                                            v_rect,
+                                            page_size,
+                                            view_mode,
+                                        );
                                     }
                                     ui.separator();
                                     ui.label(
@@ -2577,6 +2628,7 @@ impl eframe::App for OmninotesApp {
                                     }
                                 });
                         });
+                    overlay_rects.push(exit_pill.response.rect);
                     if exit_pill.response.hovered() {
                         overlay_hovered = true;
                     }
@@ -2702,16 +2754,6 @@ impl eframe::App for OmninotesApp {
                                 self.navigate_page_delta(-1);
                             }
                         }
-
-                        if self.is_focus_mode {
-                            egui::Area::new(egui::Id::new("focus_exit_chip"))
-                                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 14.0))
-                                .show(ctx, |ui| {
-                                    if ui.button("Exit Focus (F11)").clicked() {
-                                        self.is_focus_mode = false;
-                                    }
-                                });
-                        }
                     });
             }
         }
@@ -2720,7 +2762,29 @@ impl eframe::App for OmninotesApp {
         if self.screen == AppScreen::Editor {
             if self.show_layers {
                 let mut page_clone = self.active_page().clone();
+                let before = PageContentState::capture(&page_clone);
+                let prev_layer_count = page_clone.layers.len();
+                let prev_vis_lock: Vec<(String, bool, bool)> = page_clone
+                    .layers
+                    .iter()
+                    .map(|l| (l.id.clone(), l.visible, l.locked))
+                    .collect();
                 if show_layers_window(ctx, &mut page_clone, &mut self.show_layers) {
+                    let structural = page_clone.layers.len() != prev_layer_count;
+                    let vis_lock_changed = page_clone
+                        .layers
+                        .iter()
+                        .map(|l| (l.id.clone(), l.visible, l.locked))
+                        .collect::<Vec<_>>()
+                        != prev_vis_lock;
+                    let pid = page_clone.id.clone();
+                    if structural {
+                        self.history.push(&pid, before);
+                    }
+                    if structural || vis_lock_changed {
+                        self.canvas_state.selection.clear();
+                    }
+                    self.canvas_state.invalidate_stroke_cache();
                     *self.active_page_mut() = page_clone;
                     self.mark_dirty();
                 }
@@ -2842,6 +2906,9 @@ impl eframe::App for OmninotesApp {
                             let sec = self.active_nb_mut().active_section_mut();
                             sec.pages.push(*page);
                             sec.active_page_index = sec.pages.len() - 1;
+                            self.canvas_state.pan = Vec2::ZERO;
+                            self.canvas_state.invalidate_stroke_cache();
+                            self.sync_default_ink_for_page();
                             self.mark_dirty();
                             self.mcp_modal.history.push(record);
                         }
