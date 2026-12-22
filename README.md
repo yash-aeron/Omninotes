@@ -2,7 +2,7 @@
 
 Omninotes is a native Windows desktop note-taking, PDF annotation, and local AI workspace written in Pure Rust using `eframe`/`egui`, `tiny-skia`, `lopdf`, and Windows `Windows.Data.Pdf`. It compiles to a single standalone executable (`~12.8 MB`) with no Electron, Node.js, or WebView runtime overhead.
 
-**Latest Release:** [Omninotes v2.4.0](https://github.com/yash-aeron/Omninotes/releases/latest) | **License:** [MIT](LICENSE) | **Platform:** Windows 10/11 (x64)
+**Latest Release:** [Omninotes v2.4.1](https://github.com/yash-aeron/Omninotes/releases/latest) | **License:** [MIT](LICENSE) | **Platform:** Windows 10/11 (x64)
 
 ![Omninotes Paper Light PDF editor showing Goodnotes-style illustrated toolbar, Pen sub-toolbar, and margin annotation](docs/screenshots/editor-light-pdf.png)
 
@@ -99,14 +99,14 @@ src/
 
 Prebuilt Windows x64 binaries and checksums are available on the [Releases page](https://github.com/yash-aeron/Omninotes/releases/latest):
 
-- `Omninotes-2.4.0-windows-x64.zip` (portable archive containing `Omninotes.exe`, `README.md`, and `LICENSE`)
-- `Omninotes-2.4.0-windows-x64.exe` (standalone executable)
+- `Omninotes-2.4.1-windows-x64.zip` (portable archive containing `Omninotes.exe`, `README.md`, and `LICENSE`)
+- `Omninotes-2.4.1-windows-x64.exe` (standalone executable)
 - `SHA256SUMS.txt` (SHA-256 verification file)
 
 Verify a downloaded file in PowerShell before running:
 
 ```powershell
-Get-FileHash .\Omninotes-2.4.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Omninotes-2.4.1-windows-x64.zip -Algorithm SHA256
 ```
 
 ## Build from source
