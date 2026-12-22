@@ -32,6 +32,10 @@ use crate::ui::theme::{to_color32, ACCENT, DANGER, SUCCESS, WARN};
 
 pub const ZOOM_BOX_MAG: f32 = 2.4;
 
+fn clamp_safe(val: f32, lo: f32, hi: f32) -> f32 {
+    val.clamp(lo, hi.max(lo))
+}
+
 pub fn zoom_box_region_size(mag_w: f32, mag_h: f32) -> Vec2 {
     Vec2::new((mag_w / ZOOM_BOX_MAG).max(80.0), (mag_h / ZOOM_BOX_MAG).max(40.0))
 }
@@ -225,6 +229,16 @@ impl CanvasUiState {
 
     pub fn is_actively_inking(&self) -> bool {
         self.is_drawing || self.is_erasing || self.zoom_box_drawing
+    }
+
+    pub fn has_active_gesture(&self) -> bool {
+        self.is_drawing
+            || self.is_erasing
+            || self.shape_start.is_some()
+            || self.tape_start.is_some()
+            || self.dragging_lasso_selection
+            || self.lasso_resize_corner.is_some()
+            || !self.lasso_polygon.is_empty()
     }
 
     pub fn insert_rendered_pdf_page(&mut self, ctx: &egui::Context, rendered: RenderedPdfPage) {
@@ -1317,8 +1331,8 @@ pub fn show_stylus_canvas(
         }
 
         let ruler_ctrl_pos = Pos2::new(
-            (center_scr.x - 165.0).clamp(canvas_rect.left() + 8.0, canvas_rect.right() - 340.0),
-            (center_scr.y + half_thick + 8.0).clamp(canvas_rect.top() + 8.0, canvas_rect.bottom() - 42.0),
+            clamp_safe(center_scr.x - 165.0, canvas_rect.left() + 8.0, canvas_rect.right() - 340.0),
+            clamp_safe(center_scr.y + half_thick + 8.0, canvas_rect.top() + 8.0, canvas_rect.bottom() - 42.0),
         );
         let ruler_ctrl_area = egui::Area::new(egui::Id::new("concepts_ruler_controls"))
             .fixed_pos(ruler_ctrl_pos)
@@ -1407,7 +1421,7 @@ pub fn show_stylus_canvas(
         );
 
         let handle_pos = Pos2::new(
-            target_scr.left().clamp(canvas_rect.left() + 6.0, canvas_rect.right() - 88.0),
+            clamp_safe(target_scr.left(), canvas_rect.left() + 6.0, canvas_rect.right() - 88.0),
             (target_scr.top() - 22.0).max(canvas_rect.top() + 6.0),
         );
         let target_handle_area = egui::Area::new(egui::Id::new("zoom_target_drag_handle"))
@@ -1538,15 +1552,17 @@ pub fn show_stylus_canvas(
                             EguiStroke::new(1.0_f32, Color32::from_rgba_unmultiplied(150, 145, 135, 90)),
                         );
 
-                        for stroke in &page.strokes {
-                            if !visible_layers.contains_key(stroke.layer_id.as_str()) {
+                        for layer in &page.layers {
+                            if !layer.visible {
                                 continue;
                             }
-                            let ribbon = build_stroke_ribbon(&stroke.points, &stroke.style);
-                            let col = stroke_color_with_opacity(&stroke.style, 1.0);
-                            let mesh = ribbon_to_egui_mesh(&ribbon, col, mag_origin, mag_scale);
-                            if !mesh.indices.is_empty() {
-                                mag_painter.add(Shape::mesh(mesh));
+                            for stroke in page.strokes.iter().filter(|s| s.layer_id == layer.id) {
+                                let ribbon = get_or_build_ribbon(&mut state.stroke_cache, stroke);
+                                let col = stroke_color_with_opacity(&stroke.style, layer.opacity);
+                                let mesh = ribbon_to_egui_mesh(ribbon, col, mag_origin, mag_scale);
+                                if !mesh.indices.is_empty() {
+                                    mag_painter.add(Shape::mesh(mesh));
+                                }
                             }
                         }
 
@@ -1585,7 +1601,9 @@ pub fn show_stylus_canvas(
                                     }
                                 }
                             }
-                            if state.zoom_box_drawing && ctx.input(|i| i.pointer.primary_released()) {
+                            if state.zoom_box_drawing
+                                && ctx.input(|i| i.pointer.primary_released() || !i.pointer.primary_down())
+                            {
                                 state.zoom_box_drawing = false;
                                 if !state.zoom_box_points.is_empty() {
                                     let before = PageContentState::capture(page);
@@ -1680,13 +1698,36 @@ pub fn show_stylus_canvas(
         || pointer_pos.is_some_and(|p| canvas_overlay_rects.iter().any(|r| r.contains(p)));
 
     let multi_touch_active = ctx.input(|i| i.multi_touch().is_some());
+    let has_active_gesture = state.has_active_gesture();
+    let can_start = time_lapse_progress.is_none()
+        && !modal_open
+        && !over_floating_ui
+        && !multi_touch_active
+        && !read_only_mode;
 
-    if is_pan_active && !modal_open {
+    if time_lapse_progress.is_some() || read_only_mode {
+        state.is_drawing = false;
+        state.active_points.clear();
+        state.draw_hold_snapped = None;
+        state.draw_hold_origin = None;
+        state.draw_hold_base_points.clear();
+        state.is_erasing = false;
+        state.eraser_before = None;
+        state.shape_start = None;
+        state.shape_end = None;
+        state.tape_start = None;
+        state.tape_end = None;
+        state.lasso_polygon.clear();
+        state.dragging_lasso_selection = false;
+        state.lasso_drag_before = None;
+        state.lasso_resize_corner = None;
+        state.lasso_resize_snapshot = None;
+    } else if is_pan_active && !modal_open && !has_active_gesture {
         if response.dragged() {
             state.pan += response.drag_delta();
             state.clamp_pan(canvas_rect.size(), page_size, view_mode);
         }
-    } else if time_lapse_progress.is_none() && !modal_open && !over_floating_ui && !multi_touch_active {
+    } else if can_start || has_active_gesture || (style.pen_type == PenType::Laser && !modal_open && !over_floating_ui && !multi_touch_active) {
         let t_ms = now_ms().max(0) as u64;
         let to_local = |pos: Pos2| -> (f32, f32) {
             (
@@ -1695,8 +1736,40 @@ pub fn show_stylus_canvas(
             )
         };
 
+        let (touch_start_force, touch_move_samples, pointer_move_samples) = ctx.input(|i| {
+            let mut start_force: Option<f32> = None;
+            let mut t_moves: Vec<(Pos2, Option<f32>)> = Vec::new();
+            let mut p_moves: Vec<(Pos2, Option<f32>)> = Vec::new();
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Touch {
+                        phase: egui::TouchPhase::Start,
+                        force,
+                        ..
+                    } => {
+                        if let Some(f) = force {
+                            start_force = Some(*f);
+                        }
+                    }
+                    egui::Event::Touch {
+                        phase: egui::TouchPhase::Move,
+                        pos,
+                        force,
+                        ..
+                    } => {
+                        t_moves.push((*pos, *force));
+                    }
+                    egui::Event::PointerMoved(pos) => {
+                        p_moves.push((*pos, None));
+                    }
+                    _ => {}
+                }
+            }
+            (start_force, t_moves, p_moves)
+        });
+
         if let Some(pos) = pointer_pos {
-            let in_canvas = canvas_rect.contains(pos) && response.hovered();
+            let in_canvas = canvas_rect.contains(pos);
             let (raw_lx, raw_ly) = to_local(pos);
             let in_page =
                 raw_lx >= 0.0 && raw_lx <= page.width && raw_ly >= 0.0 && raw_ly <= page.height;
@@ -1707,7 +1780,14 @@ pub fn show_stylus_canvas(
             }
 
             // Laser pointer works even in Read-Only mode (presentation)
-            if style.pen_type == PenType::Laser && primary_down && canvas_rect.contains(pos) && in_page {
+            if style.pen_type == PenType::Laser
+                && primary_down
+                && canvas_rect.contains(pos)
+                && in_page
+                && !modal_open
+                && !over_floating_ui
+                && !multi_touch_active
+            {
                 if !state.laser_trail_mode {
                     state.laser_points.clear();
                 }
@@ -1721,7 +1801,7 @@ pub fn show_stylus_canvas(
                     (raw_lx, raw_ly)
                 };
 
-                if primary_pressed && in_canvas && in_page {
+                if primary_pressed && can_start && in_canvas && in_page {
                     if page.active_layer_locked() && style.pen_type != PenType::Lasso {
                         event = CanvasEvent::Toast("Active layer is locked".to_string());
                     } else {
@@ -1729,7 +1809,9 @@ pub fn show_stylus_canvas(
                             pen if pen.is_ink_tool() => {
                                 state.is_drawing = true;
                                 state.active_points.clear();
-                                let p = compute_velocity_pressure(None, lx, ly, t_ms);
+                                let p = touch_start_force
+                                    .map(|f| f.clamp(0.1, 1.0))
+                                    .unwrap_or_else(|| compute_velocity_pressure(None, lx, ly, t_ms));
                                 let pt = Point::new(lx, ly, p, t_ms);
                                 state.active_points.push(pt);
                                 state.draw_hold_anchor = pt;
@@ -1826,7 +1908,7 @@ pub fn show_stylus_canvas(
                             _ => {}
                         }
                     }
-                } else if primary_down {
+                } else if primary_down && has_active_gesture {
                     if state.is_drawing {
                         let cur_pt = Point::new(lx, ly, 0.6, t_ms);
                         if let Some(kind) = state.draw_hold_snapped {
@@ -1877,20 +1959,41 @@ pub fn show_stylus_canvas(
                                 Color32::WHITE,
                             );
                         } else {
-                            let prev = state.active_points.last().copied();
-                            let moved = ((lx - state.draw_hold_anchor.x).powi(2)
-                                + (ly - state.draw_hold_anchor.y).powi(2))
-                            .sqrt();
-                            if moved > 8.0 {
-                                state.draw_hold_anchor = cur_pt;
-                                state.draw_hold_since = Instant::now();
-                            }
-                            let should_push = prev
-                                .map(|p| ((lx - p.x).powi(2) + (ly - p.y).powi(2)).sqrt() >= 1.2)
-                                .unwrap_or(true);
-                            if should_push {
-                                let p = compute_velocity_pressure(prev, lx, ly, t_ms);
-                                state.active_points.push(Point::new(lx, ly, p, t_ms));
+                            let samples: Vec<(Pos2, Option<f32>)> = if !touch_move_samples.is_empty() {
+                                touch_move_samples
+                            } else if !pointer_move_samples.is_empty() {
+                                pointer_move_samples
+                            } else {
+                                vec![(pos, None)]
+                            };
+                            for (sample_pos, sample_force) in samples {
+                                let (srx, sry) = to_local(sample_pos);
+                                let (slx, sly) = snap_point_to_ruler(srx, sry, state);
+                                let s_pt = Point::new(slx, sly, 0.6, t_ms);
+                                let moved = ((slx - state.draw_hold_anchor.x).powi(2)
+                                    + (sly - state.draw_hold_anchor.y).powi(2))
+                                .sqrt();
+                                if moved > 8.0 {
+                                    state.draw_hold_anchor = s_pt;
+                                    state.draw_hold_since = Instant::now();
+                                }
+                                let prev = state.active_points.last().copied();
+                                let should_push = prev
+                                    .map(|p| ((slx - p.x).powi(2) + (sly - p.y).powi(2)).sqrt() >= 1.2)
+                                    .unwrap_or(true);
+                                if should_push {
+                                    let p = if let Some(f) = sample_force {
+                                        let fc = f.clamp(0.1, 1.0);
+                                        if let Some(pr) = prev {
+                                            (pr.pressure * 0.35 + fc * 0.65).clamp(0.1, 1.0)
+                                        } else {
+                                            fc
+                                        }
+                                    } else {
+                                        compute_velocity_pressure(prev, slx, sly, t_ms)
+                                    };
+                                    state.active_points.push(Point::new(slx, sly, p, t_ms));
+                                }
                             }
                             if auto_snap_shapes {
                                 ctx.request_repaint_after(Duration::from_millis(45));
@@ -2001,7 +2104,7 @@ pub fn show_stylus_canvas(
             }
         }
 
-        if primary_released && !read_only_mode {
+        if (primary_released || !primary_down) && has_active_gesture && !read_only_mode {
             if state.is_drawing {
                 state.is_drawing = false;
                 let was_hold_snapped = state.draw_hold_snapped.take();
@@ -2202,5 +2305,26 @@ mod tests {
         let mapped_h = mag_h / ZOOM_BOX_MAG;
         assert!((mapped_w - region.x).abs() < 0.01);
         assert!((mapped_h - region.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn clamp_safe_handles_inverted_narrow_bounds() {
+        assert_eq!(clamp_safe(50.0, 200.0, 120.0), 200.0);
+        assert_eq!(clamp_safe(250.0, 200.0, 120.0), 200.0);
+        assert_eq!(clamp_safe(150.0, 100.0, 300.0), 150.0);
+    }
+
+    #[test]
+    fn has_active_gesture_tracks_all_in_flight_tools() {
+        let mut st = CanvasUiState::default();
+        assert!(!st.has_active_gesture());
+        st.is_drawing = true;
+        assert!(st.has_active_gesture());
+        st.is_drawing = false;
+        st.shape_start = Some(Point::new(0.0, 0.0, 0.5, 0));
+        assert!(st.has_active_gesture());
+        st.shape_start = None;
+        st.lasso_polygon.push(Point::new(1.0, 2.0, 0.5, 0));
+        assert!(st.has_active_gesture());
     }
 }

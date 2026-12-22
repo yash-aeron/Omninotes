@@ -2616,7 +2616,10 @@ impl eframe::App for OmninotesApp {
                 }
 
                 // Main Stylus Canvas
-                let modal_open = self.any_modal_open() || overlay_hovered || self.pdf_import_status.is_some();
+                let overlay_blocks_canvas =
+                    overlay_hovered && !self.canvas_state.has_active_gesture();
+                let modal_open =
+                    self.any_modal_open() || overlay_blocks_canvas || self.pdf_import_status.is_some();
                 let scribble_erase = self.workspace.settings.scribble_to_erase;
                 let auto_snap = self.workspace.settings.auto_snap_shapes;
                 let stroke_eraser = self.workspace.settings.stroke_eraser_mode;
