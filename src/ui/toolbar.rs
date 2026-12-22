@@ -1,7 +1,7 @@
 use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 
 use crate::model::{
-    CustomElement, Notebook, Page, PaperPattern, PaperTheme, PenType, ShapeKind, StickerKind,
+    CustomElement, Notebook, PaperPattern, PaperTheme, PenType, ShapeKind, StickerKind,
     StrokeStyle, UiTheme, ViewMode,
 };
 use crate::ui::icons::{paint_tool_icon, ToolIcon};
@@ -445,6 +445,10 @@ fn pen_slot_choice(
     }
 }
 
+fn clamp_safe(val: f32, min_v: f32, max_v: f32) -> f32 {
+    val.clamp(min_v, max_v.max(min_v))
+}
+
 /// Clutter-free Goodnotes-style editor header + illustrated icons + contextual sub-toolbars + visual Stickers & Color Wheel popovers.
 #[allow(clippy::too_many_arguments)]
 pub fn show_editor_header(
@@ -453,7 +457,9 @@ pub fn show_editor_header(
     notebooks: &[Notebook],
     open_tabs: &[String],
     active_nb_id: &str,
-    page: &mut Page,
+    page_title: &mut String,
+    page_pattern: PaperPattern,
+    page_theme: PaperTheme,
     style: &mut StrokeStyle,
     shape_kind: ShapeKind,
     laser_trail_mode: bool,
@@ -634,7 +640,7 @@ pub fn show_editor_header(
                     }
 
                     ui.add(
-                        egui::TextEdit::singleline(&mut page.title)
+                        egui::TextEdit::singleline(page_title)
                             .frame(false)
                             .desired_width(220.0)
                             .hint_text("Untitled Page"),
@@ -698,12 +704,15 @@ pub fn show_editor_header(
                 }
 
                 // Center primary tool icons (10 crisp Goodnotes-style illustrated buttons)
-                let slot_w = 34.0_f32;
-                let slot_gap = 3.0_f32;
+                let avail = ui.available_width();
                 let tool_count = 10usize;
-                let tools_w = tool_count as f32 * slot_w + (tool_count - 1) as f32 * slot_gap;
                 let right_reserve = 114.0_f32;
-                let pad_left = ((ui.available_width() - tools_w - right_reserve) * 0.5).max(6.0);
+                let slot_gap = if avail < 520.0 { 2.0 } else { 3.0 };
+                let slot_w = ((avail - right_reserve - 46.0 - (tool_count as f32 - 1.0) * slot_gap)
+                    / tool_count as f32)
+                    .clamp(24.0, 34.0);
+                let tools_w = tool_count as f32 * slot_w + (tool_count - 1) as f32 * slot_gap;
+                let pad_left = ((avail - tools_w - right_reserve) * 0.5).max(6.0);
                 ui.add_space(pad_left);
 
                 let (strip_rect, _) =
@@ -771,7 +780,8 @@ pub fn show_editor_header(
                             Color32::from_rgba_unmultiplied(150, 145, 135, 32),
                         );
                     }
-                    let icon_rect = Rect::from_center_size(r.center(), Vec2::splat(20.0));
+                    let icon_rect =
+                        Rect::from_center_size(r.center(), Vec2::splat((slot_w - 10.0).clamp(14.0, 20.0)));
                     paint_tool_icon(ui, icon_rect, icon, 1.0);
 
                     if resp.on_hover_text(tip).clicked() {
@@ -888,11 +898,13 @@ pub fn show_editor_header(
     if show_bar {
         let min_left = if show_pages { 248.0 + 96.0 } else { 96.0 };
         let half_est = (state.last_sub_width * 0.5).clamp(110.0, 340.0);
-        let max_center = (screen.right() - half_est - 12.0).max(screen.left() + min_left + half_est);
-        let clamped_center = strip_center_x.clamp(screen.left() + min_left + half_est, max_center);
+        let min_center = (screen.left() + min_left + half_est).min(screen.center().x);
+        let max_center = (screen.right() - half_est - 12.0).max(min_center);
+        let clamped_center = strip_center_x.clamp(min_center, max_center);
         let sub_area = egui::Area::new(egui::Id::new("goodnotes_sub_toolbar_pill"))
             .pivot(egui::Align2::CENTER_TOP)
             .fixed_pos(Pos2::new(clamped_center, header_bottom + 6.0))
+            .constrain_to(screen)
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -1122,7 +1134,10 @@ pub fn show_editor_header(
                         });
                     });
             });
-        state.last_sub_width = sub_area.response.rect.width().max(120.0);
+        let new_sub_w = sub_area.response.rect.width().max(120.0);
+        if (new_sub_w - state.last_sub_width).abs() > 2.0 {
+            state.last_sub_width = new_sub_w;
+        }
         overlay_rects.push(sub_area.response.rect);
         sub_bar_bottom = sub_area.response.rect.bottom();
     }
@@ -1130,8 +1145,11 @@ pub fn show_editor_header(
     // Visual Stickers & Elements Grid Popover (Goodnotes-style miniature card picker!)
     if state.show_stickers_popover {
         let pop_w = 278.0_f32;
-        let pop_x = (stickers_btn_x - pop_w * 0.5)
-            .clamp(screen.left() + 12.0, screen.right() - pop_w - 12.0);
+        let pop_x = clamp_safe(
+            stickers_btn_x - pop_w * 0.5,
+            screen.left() + 12.0,
+            screen.right() - pop_w - 12.0,
+        );
         let st_area = egui::Area::new(egui::Id::new("goodnotes_stickers_popover"))
             .fixed_pos(Pos2::new(pop_x, header_bottom + 6.0))
             .order(egui::Order::Foreground)
@@ -1194,8 +1212,11 @@ pub fn show_editor_header(
     // Illustrated Tools Popover (Code Block, Ruler, Zoom Box, Flashcards, Layers)
     if state.show_tools_popover {
         let pop_w = 228.0_f32;
-        let pop_x = (tools_btn_x - pop_w * 0.5)
-            .clamp(screen.left() + 12.0, screen.right() - pop_w - 12.0);
+        let pop_x = clamp_safe(
+            tools_btn_x - pop_w * 0.5,
+            screen.left() + 12.0,
+            screen.right() - pop_w - 12.0,
+        );
         let t_area = egui::Area::new(egui::Id::new("goodnotes_tools_popover"))
             .fixed_pos(Pos2::new(pop_x, header_bottom + 6.0))
             .order(egui::Order::Foreground)
@@ -1275,7 +1296,11 @@ pub fn show_editor_header(
     // Export & Paper Stationery Popover
     if state.show_export_popover {
         let pop_w = 244.0_f32;
-        let pop_x = (export_btn_x - pop_w).clamp(screen.left() + 12.0, screen.right() - pop_w - 12.0);
+        let pop_x = clamp_safe(
+            export_btn_x - pop_w,
+            screen.left() + 12.0,
+            screen.right() - pop_w - 12.0,
+        );
         let e_area = egui::Area::new(egui::Id::new("goodnotes_export_popover"))
             .fixed_pos(Pos2::new(pop_x, header_bottom + 6.0))
             .order(egui::Order::Foreground)
@@ -1309,7 +1334,7 @@ pub fn show_editor_header(
                         ui.label(RichText::new("Paper Template").strong().size(11.5));
                         ui.horizontal_wrapped(|ui| {
                             for pat in PaperPattern::ALL {
-                                if ui.selectable_label(page.pattern == pat, pat.label()).clicked() {
+                                if ui.selectable_label(page_pattern == pat, pat.label()).clicked() {
                                     action = ToolbarAction::SetPattern(pat);
                                     state.show_export_popover = false;
                                 }
@@ -1319,7 +1344,7 @@ pub fn show_editor_header(
                         ui.label(RichText::new("Paper Theme").strong().size(11.5));
                         ui.horizontal_wrapped(|ui| {
                             for th in PaperTheme::ALL {
-                                if ui.selectable_label(page.theme == th, th.label()).clicked() {
+                                if ui.selectable_label(page_theme == th, th.label()).clicked() {
                                     action = ToolbarAction::SetTheme(th);
                                     state.show_export_popover = false;
                                 }
@@ -1333,7 +1358,11 @@ pub fn show_editor_header(
     // Overflow More Options Popover
     if state.show_more_popover {
         let pop_w = 242.0_f32;
-        let pop_x = (more_btn_x - pop_w).clamp(screen.left() + 12.0, screen.right() - pop_w - 12.0);
+        let pop_x = clamp_safe(
+            more_btn_x - pop_w,
+            screen.left() + 12.0,
+            screen.right() - pop_w - 12.0,
+        );
         let m_area = egui::Area::new(egui::Id::new("goodnotes_more_popover"))
             .fixed_pos(Pos2::new(pop_x, header_bottom + 6.0))
             .order(egui::Order::Foreground)
@@ -1424,8 +1453,11 @@ pub fn show_editor_header(
     // Anchored Color Wheel Popover (stays open while dragging HSV picker/sliders!)
     if state.show_color_wheel && matches!(active_slot, 1 | 6) {
         let pop_w = 248.0_f32;
-        let pop_x =
-            (wheel_anchor_x - pop_w * 0.5).clamp(screen.left() + 12.0, screen.right() - pop_w - 12.0);
+        let pop_x = clamp_safe(
+            wheel_anchor_x - pop_w * 0.5,
+            screen.left() + 12.0,
+            screen.right() - pop_w - 12.0,
+        );
         let cw_area = egui::Area::new(egui::Id::new("goodnotes_color_wheel_popover"))
             .fixed_pos(Pos2::new(pop_x, sub_bar_bottom + 6.0))
             .order(egui::Order::Foreground)
@@ -1479,8 +1511,11 @@ pub fn show_editor_header(
     // Anchored Pen Gestures & Width Popover
     if state.show_pen_settings && active_slot == 1 {
         let pop_w = 248.0_f32;
-        let pop_x =
-            (wheel_anchor_x + 28.0 - pop_w * 0.5).clamp(screen.left() + 12.0, screen.right() - pop_w - 12.0);
+        let pop_x = clamp_safe(
+            wheel_anchor_x + 28.0 - pop_w * 0.5,
+            screen.left() + 12.0,
+            screen.right() - pop_w - 12.0,
+        );
         let ps_area = egui::Area::new(egui::Id::new("goodnotes_pen_settings_popover"))
             .fixed_pos(Pos2::new(pop_x, sub_bar_bottom + 6.0))
             .order(egui::Order::Foreground)

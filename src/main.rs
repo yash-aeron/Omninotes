@@ -24,7 +24,8 @@ fn main() -> eframe::Result<()> {
         .with_title("Omninotes — Pure Rust Stylus & AI Notes Studio")
         .with_inner_size([1240.0, 740.0])
         .with_min_inner_size([640.0, 480.0])
-        .with_position([40.0, 24.0]);
+        .with_position([40.0, 24.0])
+        .with_transparent(false);
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
@@ -33,6 +34,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         persist_window: false,
+        vsync: true,
         ..Default::default()
     };
 

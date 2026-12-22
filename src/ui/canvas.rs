@@ -223,6 +223,10 @@ impl CanvasUiState {
         self.stroke_cache.clear();
     }
 
+    pub fn is_actively_inking(&self) -> bool {
+        self.is_drawing || self.is_erasing || self.zoom_box_drawing
+    }
+
     pub fn insert_rendered_pdf_page(&mut self, ctx: &egui::Context, rendered: RenderedPdfPage) {
         if rendered.width == 0 || rendered.height == 0 || rendered.rgba.is_empty() {
             return;

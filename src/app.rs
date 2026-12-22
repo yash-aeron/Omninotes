@@ -1693,7 +1693,7 @@ impl eframe::App for OmninotesApp {
             ctx.request_repaint_after(Duration::from_millis(600));
         }
 
-        if self.dirty && self.workspace.settings.auto_save {
+        if self.dirty && self.workspace.settings.auto_save && !self.canvas_state.is_actively_inking() {
             if self.last_mutation.elapsed() >= Duration::from_millis(500)
                 && self.last_save_attempt.elapsed() >= Duration::from_secs(2)
             {
@@ -1833,7 +1833,10 @@ impl eframe::App for OmninotesApp {
                 let mut overlay_hovered = false;
 
                 if !self.is_focus_mode {
-                    let mut page_clone = self.active_page().clone();
+                    let (mut page_title, page_pattern, page_theme) = {
+                        let p = self.active_page();
+                        (p.title.clone(), p.pattern, p.theme)
+                    };
                     let mut quick_colors = self.workspace.settings.quick_colors;
                     let quick_sizes = self.workspace.settings.quick_sizes;
                     let (hdr_act, hdr_rects) = show_editor_header(
@@ -1842,7 +1845,9 @@ impl eframe::App for OmninotesApp {
                         &self.workspace.notebooks,
                         &self.workspace.open_notebook_tabs,
                         &self.workspace.active_notebook_id,
-                        &mut page_clone,
+                        &mut page_title,
+                        page_pattern,
+                        page_theme,
                         &mut self.style,
                         self.shape_kind,
                         self.canvas_state.laser_trail_mode,
@@ -1868,8 +1873,10 @@ impl eframe::App for OmninotesApp {
                         self.workspace.settings.quick_colors = quick_colors;
                         self.mark_dirty();
                     }
-                    if page_clone.title != self.active_page().title {
-                        *self.active_page_mut() = page_clone;
+                    if page_title != self.active_page().title {
+                        let p = self.active_page_mut();
+                        p.title = page_title;
+                        p.touch();
                         self.mark_dirty();
                     }
                     self.handle_toolbar_action(hdr_act);
@@ -2603,25 +2610,28 @@ impl eframe::App for OmninotesApp {
                             None
                         };
 
-                        let mut page_clone = self.active_page().clone();
-                        let ev = show_stylus_canvas(
-                            ctx,
-                            ui,
-                            &mut page_clone,
-                            &self.style,
-                            self.shape_kind,
-                            view_mode,
-                            auto_snap,
-                            scribble_erase,
-                            stroke_eraser,
-                            read_only,
-                            modal_open,
-                            tl_progress,
-                            &mut self.history,
-                            &mut self.canvas_state,
-                            &mut self.pdf_renderer,
-                        );
-                        *self.active_page_mut() = page_clone;
+                        let nb_idx = self.active_nb_index();
+                        let ev = {
+                            let sec = self.workspace.notebooks[nb_idx].active_section_mut();
+                            let p_idx = sec.active_page_index.min(sec.pages.len() - 1);
+                            show_stylus_canvas(
+                                ctx,
+                                ui,
+                                &mut sec.pages[p_idx],
+                                &self.style,
+                                self.shape_kind,
+                                view_mode,
+                                auto_snap,
+                                scribble_erase,
+                                stroke_eraser,
+                                read_only,
+                                modal_open,
+                                tl_progress,
+                                &mut self.history,
+                                &mut self.canvas_state,
+                                &mut self.pdf_renderer,
+                            )
+                        };
                         match ev {
                             CanvasEvent::None => {}
                             CanvasEvent::Mutated => {
@@ -2678,68 +2688,76 @@ impl eframe::App for OmninotesApp {
 
         // Floating Panels & Modals
         if self.screen == AppScreen::Editor {
-            let mut page_clone = self.active_page().clone();
-            if show_layers_window(ctx, &mut page_clone, &mut self.show_layers) {
-                *self.active_page_mut() = page_clone;
-                self.mark_dirty();
-            }
-
-            let stroke_count = self.active_page().strokes.len();
-            show_timelapse_window(ctx, stroke_count, &mut self.timelapse_state);
-
-            let mut nb_clone = self.active_nb().clone();
-            if show_flashcards_modal(ctx, &mut nb_clone, &mut self.flashcards_state) {
-                *self.active_nb_mut() = nb_clone;
-                self.mark_dirty();
-            }
-
-            let page_snapshot = self.active_page().clone();
-            let hist_act = show_history_modal(
-                ctx,
-                &page_snapshot,
-                &mut self.show_history_modal,
-                &mut self.history_label_buf,
-            );
-            match hist_act {
-                HistoryModalAction::None => {}
-                HistoryModalAction::CreateSnapshot(label) => {
-                    let page_ref = self.active_page().clone();
-                    if let Ok(json) = page_ref.snapshot_json() {
-                        let snap = PageSnapshot {
-                            id: Uuid::new_v4().to_string(),
-                            timestamp: now_ms(),
-                            label,
-                            stroke_count: page_ref.strokes.len(),
-                            page_json: json,
-                        };
-                        self.active_page_mut().snapshots.push(snap);
-                        self.mark_dirty();
-                        self.set_toast("Saved page snapshot");
-                    }
+            if self.show_layers {
+                let mut page_clone = self.active_page().clone();
+                if show_layers_window(ctx, &mut page_clone, &mut self.show_layers) {
+                    *self.active_page_mut() = page_clone;
+                    self.mark_dirty();
                 }
-                HistoryModalAction::RestoreSnapshot(snap_id) => {
-                    let existing_snaps = self.active_page().snapshots.clone();
-                    let current_page_id = self.active_page().id.clone();
-                    if let Some(found) = existing_snaps.iter().find(|s| s.id == snap_id) {
-                        if let Ok(mut restored) = serde_json::from_str::<Page>(&found.page_json) {
-                            let before = PageContentState::capture(self.active_page());
-                            restored.id = current_page_id.clone();
-                            restored.snapshots = existing_snaps;
-                            restored.touch();
-                            *self.active_page_mut() = restored;
-                            self.history.push(&current_page_id, before);
-                            self.canvas_state.invalidate_stroke_cache();
-                            self.sync_default_ink_for_page();
+            }
+
+            if self.timelapse_state.is_open {
+                let stroke_count = self.active_page().strokes.len();
+                show_timelapse_window(ctx, stroke_count, &mut self.timelapse_state);
+            }
+
+            if self.flashcards_state.is_open {
+                let mut nb_clone = self.active_nb().clone();
+                if show_flashcards_modal(ctx, &mut nb_clone, &mut self.flashcards_state) {
+                    *self.active_nb_mut() = nb_clone;
+                    self.mark_dirty();
+                }
+            }
+
+            if self.show_history_modal {
+                let page_snapshot = self.active_page().clone();
+                let hist_act = show_history_modal(
+                    ctx,
+                    &page_snapshot,
+                    &mut self.show_history_modal,
+                    &mut self.history_label_buf,
+                );
+                match hist_act {
+                    HistoryModalAction::None => {}
+                    HistoryModalAction::CreateSnapshot(label) => {
+                        let page_ref = self.active_page().clone();
+                        if let Ok(json) = page_ref.snapshot_json() {
+                            let snap = PageSnapshot {
+                                id: Uuid::new_v4().to_string(),
+                                timestamp: now_ms(),
+                                label,
+                                stroke_count: page_ref.strokes.len(),
+                                page_json: json,
+                            };
+                            self.active_page_mut().snapshots.push(snap);
                             self.mark_dirty();
-                            self.set_toast("Restored page snapshot");
+                            self.set_toast("Saved page snapshot");
                         }
                     }
-                }
-                HistoryModalAction::DeleteSnapshot(snap_id) => {
-                    self.active_page_mut()
-                        .snapshots
-                        .retain(|s| s.id != snap_id);
-                    self.mark_dirty();
+                    HistoryModalAction::RestoreSnapshot(snap_id) => {
+                        let existing_snaps = self.active_page().snapshots.clone();
+                        let current_page_id = self.active_page().id.clone();
+                        if let Some(found) = existing_snaps.iter().find(|s| s.id == snap_id) {
+                            if let Ok(mut restored) = serde_json::from_str::<Page>(&found.page_json) {
+                                let before = PageContentState::capture(self.active_page());
+                                restored.id = current_page_id.clone();
+                                restored.snapshots = existing_snaps;
+                                restored.touch();
+                                *self.active_page_mut() = restored;
+                                self.history.push(&current_page_id, before);
+                                self.canvas_state.invalidate_stroke_cache();
+                                self.sync_default_ink_for_page();
+                                self.mark_dirty();
+                                self.set_toast("Restored page snapshot");
+                            }
+                        }
+                    }
+                    HistoryModalAction::DeleteSnapshot(snap_id) => {
+                        self.active_page_mut()
+                            .snapshots
+                            .retain(|s| s.id != snap_id);
+                        self.mark_dirty();
+                    }
                 }
             }
         }
@@ -2922,7 +2940,7 @@ impl eframe::App for OmninotesApp {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.llama_server.stop();
         let _ = save_workspace(&self.workspace);
     }
