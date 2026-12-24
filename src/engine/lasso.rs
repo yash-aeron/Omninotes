@@ -60,6 +60,47 @@ impl CanvasClipboard {
     }
 }
 
+pub fn select_all_on_page(page: &Page) -> LassoSelection {
+    let editable_layers: HashSet<&str> = page
+        .layers
+        .iter()
+        .filter(|l| l.visible && !l.locked)
+        .map(|l| l.id.as_str())
+        .collect();
+    LassoSelection {
+        stroke_ids: page
+            .strokes
+            .iter()
+            .filter(|s| editable_layers.contains(s.layer_id.as_str()))
+            .map(|s| s.id.clone())
+            .collect(),
+        text_ids: page
+            .text_blocks
+            .iter()
+            .filter(|t| editable_layers.contains(t.layer_id.as_str()))
+            .map(|t| t.id.clone())
+            .collect(),
+        code_ids: page
+            .code_blocks
+            .iter()
+            .filter(|c| editable_layers.contains(c.layer_id.as_str()))
+            .map(|c| c.id.clone())
+            .collect(),
+        image_ids: page
+            .images
+            .iter()
+            .filter(|i| editable_layers.contains(i.layer_id.as_str()))
+            .map(|i| i.id.clone())
+            .collect(),
+        sticker_ids: page
+            .stickers
+            .iter()
+            .filter(|s| editable_layers.contains(s.layer_id.as_str()))
+            .map(|s| s.id.clone())
+            .collect(),
+    }
+}
+
 pub fn snapshot_selection(page: &Page, sel: &LassoSelection) -> CanvasClipboard {
     CanvasClipboard {
         strokes: page
@@ -979,5 +1020,24 @@ mod tests {
         assert!((dst.strokes[0].points[0].x - 50.0).abs() < 0.01);
         assert!((dst.images[0].x - (600.0 - 120.0 - 8.0)).abs() < 0.01);
         assert!((dst.images[0].y - (800.0 - 160.0 - 8.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn select_all_on_page_skips_hidden_and_locked_layers() {
+        let mut page = Page::new("All", PaperPattern::Blank, PaperTheme::White);
+        page.layers[0].locked = true;
+        page.strokes.push(Stroke::new(
+            "layer-1",
+            vec![Point::new(0.0, 0.0, 0.5, 0)],
+            StrokeStyle::default(),
+        ));
+        page.strokes.push(Stroke::new(
+            "layer-2",
+            vec![Point::new(10.0, 10.0, 0.5, 0)],
+            StrokeStyle::default(),
+        ));
+        let sel = select_all_on_page(&page);
+        assert_eq!(sel.stroke_ids.len(), 1);
+        assert_eq!(sel.stroke_ids[0], page.strokes[1].id);
     }
 }

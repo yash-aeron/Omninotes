@@ -658,6 +658,82 @@ impl Page {
     }
 }
 
+/// Extract a UTF-8-safe ±45-character context snippet around the first case-insensitive match.
+fn extract_snippet(text: &str, q_lower: &str) -> Option<String> {
+    if q_lower.is_empty() {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let byte_pos = lower.find(q_lower)?;
+    let match_chars = lower[..byte_pos].chars().count();
+    let q_chars = q_lower.chars().count();
+    let all_chars: Vec<char> = text.chars().collect();
+    let total = all_chars.len();
+    let start = match_chars.saturating_sub(36);
+    let end = (match_chars + q_chars + 44).min(total);
+    let mut s = String::new();
+    if start > 0 {
+        s.push_str("...");
+    }
+    for &c in &all_chars[start..end] {
+        s.push(if c == '\n' || c == '\r' { ' ' } else { c });
+    }
+    if end < total {
+        s.push_str("...");
+    }
+    Some(s.trim().to_string())
+}
+
+/// Unified page search helper covering titles, tags, text blocks, code blocks, stickers,
+/// AI transcription, and extracted PDF text. Returns `(source_badge, snippet)`.
+pub fn page_match_snippet(page: &Page, q_lower: &str) -> Option<(&'static str, String)> {
+    if q_lower.is_empty() {
+        return None;
+    }
+    if page.title.to_lowercase().contains(q_lower) {
+        return Some(("Title", page.title.clone()));
+    }
+    for tag in &page.tags {
+        if tag.to_lowercase().contains(q_lower) {
+            return Some(("Tag", format!("#{tag}")));
+        }
+    }
+    for tb in &page.text_blocks {
+        if let Some(snip) = extract_snippet(&tb.text, q_lower) {
+            return Some(("Text", snip));
+        }
+    }
+    for cb in &page.code_blocks {
+        if let Some(snip) = extract_snippet(&cb.code, q_lower) {
+            return Some(("Code", snip));
+        }
+    }
+    for st in &page.stickers {
+        if let Some(snip) = extract_snippet(&st.text, q_lower) {
+            return Some(("Sticker", snip));
+        }
+    }
+    if let Some(ref tr) = page.ai_transcription {
+        if let Some(snip) = extract_snippet(tr, q_lower) {
+            return Some(("Notes", snip));
+        }
+    }
+    if let Some(ref pdf) = page.pdf_backing {
+        if let Some(snip) = extract_snippet(&pdf.extracted_text, q_lower) {
+            return Some(("PDF", snip));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PdfOutlineEntry {
+    pub title: String,
+    pub page_index: usize,
+    #[serde(default)]
+    pub depth: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Section {
     pub id: String,
@@ -666,6 +742,8 @@ pub struct Section {
     pub active_page_index: usize,
     #[serde(default)]
     pub page_groups: Vec<PageGroup>,
+    #[serde(default)]
+    pub pdf_outline: Vec<PdfOutlineEntry>,
 }
 
 impl Section {
@@ -676,6 +754,7 @@ impl Section {
             pages: vec![first_page],
             active_page_index: 0,
             page_groups: Vec::new(),
+            pdf_outline: Vec::new(),
         }
     }
 }
@@ -806,6 +885,10 @@ pub struct AppSettings {
     pub quick_colors: [[u8; 4]; 3],
     #[serde(default = "default_quick_sizes")]
     pub quick_sizes: [f32; 3],
+    #[serde(default)]
+    pub last_export_dir: String,
+    #[serde(default)]
+    pub last_import_dir: String,
 }
 
 impl Default for AppSettings {
@@ -827,6 +910,8 @@ impl Default for AppSettings {
             llama_port: default_llama_port(),
             quick_colors: default_quick_colors(),
             quick_sizes: default_quick_sizes(),
+            last_export_dir: String::new(),
+            last_import_dir: String::new(),
         }
     }
 }
@@ -1105,5 +1190,51 @@ mod tests {
             ws.notebooks[0].active_section_id,
             ws.notebooks[0].sections[0].id
         );
+    }
+
+    #[test]
+    fn page_match_snippet_covers_all_sources_and_utf8() {
+        let mut page = Page::new("Calculus Notes", PaperPattern::Ruled, PaperTheme::White);
+        page.tags.push("exam-prep".into());
+        page.text_blocks.push(TextBlock {
+            id: "t1".into(),
+            layer_id: "layer-2".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 40.0,
+            text: "Remember ∫ f(x) dx = F(x) + C and αβγ convergence.".into(),
+            font_size: 16.0,
+            color: [0, 0, 0, 255],
+        });
+        page.code_blocks.push(CodeBlock {
+            id: "c1".into(),
+            layer_id: "layer-2".into(),
+            x: 0.0,
+            y: 50.0,
+            width: 200.0,
+            height: 60.0,
+            language: "rust".into(),
+            code: "fn simpson_rule() {}".into(),
+        });
+        page.stickers.push(StickerElement {
+            id: "s1".into(),
+            layer_id: "layer-2".into(),
+            x: 0.0,
+            y: 120.0,
+            width: 120.0,
+            height: 80.0,
+            kind: StickerKind::StickyNoteYellow,
+            text: "Quiz Friday!".into(),
+            checked: false,
+        });
+        assert_eq!(page_match_snippet(&page, "calculus").unwrap().0, "Title");
+        assert_eq!(page_match_snippet(&page, "exam").unwrap().0, "Tag");
+        let (src, snip) = page_match_snippet(&page, "αβγ").unwrap();
+        assert_eq!(src, "Text");
+        assert!(snip.contains("αβγ"));
+        assert_eq!(page_match_snippet(&page, "simpson").unwrap().0, "Code");
+        assert_eq!(page_match_snippet(&page, "quiz").unwrap().0, "Sticker");
+        assert!(page_match_snippet(&page, "notfound").is_none());
     }
 }

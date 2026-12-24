@@ -22,6 +22,36 @@ fn resample_segment(a: Point, b: Point, steps: usize) -> Vec<Point> {
     out
 }
 
+/// Constrain a shape drag endpoint when `Shift` is held:
+/// - `Rectangle`/`Circle`/`Triangle`: equal width and height
+/// - `Line`/`Arrow`: snap angle to nearest 15° increment
+pub fn constrain_shape_end(kind: ShapeKind, start: Point, end: Point) -> Point {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    match kind {
+        ShapeKind::Line | ShapeKind::Arrow => {
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 1.0 {
+                return end;
+            }
+            let step = std::f32::consts::PI / 12.0; // 15 deg
+            let angle = (dy.atan2(dx) / step).round() * step;
+            Point::new(
+                start.x + angle.cos() * len,
+                start.y + angle.sin() * len,
+                end.pressure,
+                end.time_ms,
+            )
+        }
+        ShapeKind::Rectangle | ShapeKind::Circle | ShapeKind::Triangle => {
+            let d = dx.abs().max(dy.abs());
+            let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+            let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+            Point::new(start.x + sx * d, start.y + sy * d, end.pressure, end.time_ms)
+        }
+    }
+}
+
 pub fn generate_shape_points(kind: ShapeKind, start: Point, end: Point) -> Vec<Point> {
     match kind {
         ShapeKind::Line => resample_segment(start, end, 14),
@@ -697,5 +727,24 @@ mod tests {
         // Center-based scaling preserves closed shape size cleanly
         let scaled = scale_points_about_center(&oval, Point::new(220.0, 180.0, 0.6, 0), 1.5);
         assert!((scaled[0].x - (220.0 + 135.0)).abs() < 0.1);
+    }
+
+    #[test]
+    fn constrain_shape_end_enforces_square_circle_and_15_deg_angles() {
+        let s = Point::new(100.0, 100.0, 0.5, 0);
+        let sq = constrain_shape_end(ShapeKind::Rectangle, s, Point::new(160.0, 125.0, 0.5, 1));
+        assert!(((sq.x - s.x).abs() - (sq.y - s.y).abs()).abs() < 0.01);
+        assert_eq!(sq.x, 160.0);
+        assert_eq!(sq.y, 160.0);
+
+        let ci = constrain_shape_end(ShapeKind::Circle, s, Point::new(60.0, 120.0, 0.5, 1));
+        assert_eq!(ci.x, 60.0);
+        assert_eq!(ci.y, 140.0);
+
+        let ln = constrain_shape_end(ShapeKind::Line, s, Point::new(200.0, 103.0, 0.5, 1));
+        assert!((ln.y - 100.0).abs() < 0.05);
+
+        let d45 = constrain_shape_end(ShapeKind::Arrow, s, Point::new(150.0, 146.0, 0.5, 1));
+        assert!(((d45.x - s.x) - (d45.y - s.y)).abs() < 0.05);
     }
 }
