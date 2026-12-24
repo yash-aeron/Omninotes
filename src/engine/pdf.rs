@@ -1,12 +1,131 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 
-use lopdf::Document;
+use lopdf::{Document, ObjectId};
 
 use crate::engine::pdf_render::inspect_pdf_page_sizes;
 use crate::engine::security::{MAX_PDF_BYTES, MAX_PDF_PAGES};
 use crate::engine::storage::{resolve_pdf_path, store_pdf_copy};
-use crate::model::{Page, PaperPattern, PaperTheme, PdfPageBacking};
+use crate::model::{Page, PaperPattern, PaperTheme, PdfOutlineEntry, PdfPageBacking};
+
+const MAX_OUTLINE_ENTRIES: usize = 200;
+
+fn pdf_string_to_rust(obj: &lopdf::Object) -> Option<String> {
+    let bytes = obj.as_str().ok()?;
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+            .collect();
+        Some(String::from_utf16_lossy(&u16s).trim().to_string())
+    } else {
+        Some(String::from_utf8_lossy(bytes).trim().to_string())
+    }
+}
+
+fn resolve_dest_page_index(
+    doc: &Document,
+    dest_obj: &lopdf::Object,
+    page_id_to_index: &HashMap<ObjectId, usize>,
+) -> Option<usize> {
+    let resolved = doc.dereference(dest_obj).ok()?.1;
+    if let Ok(arr) = resolved.as_array() {
+        if let Some(first) = arr.first() {
+            if let Ok(id) = first.as_reference() {
+                return page_id_to_index.get(&id).copied();
+            }
+        }
+    }
+    if let Ok(id) = resolved.as_reference() {
+        return page_id_to_index.get(&id).copied();
+    }
+    None
+}
+
+fn walk_outline_node(
+    doc: &Document,
+    node_id: ObjectId,
+    depth: u8,
+    page_id_to_index: &HashMap<ObjectId, usize>,
+    visited: &mut HashSet<ObjectId>,
+    out: &mut Vec<PdfOutlineEntry>,
+) {
+    let mut cur = Some(node_id);
+    while let Some(id) = cur {
+        if out.len() >= MAX_OUTLINE_ENTRIES || !visited.insert(id) {
+            return;
+        }
+        let Ok(dict) = doc.get_dictionary(id) else {
+            return;
+        };
+        let title = dict
+            .get(b"Title")
+            .ok()
+            .and_then(|o| doc.dereference(o).ok().map(|(_, v)| v))
+            .and_then(pdf_string_to_rust)
+            .unwrap_or_default();
+
+        let page_index = dict
+            .get(b"Dest")
+            .ok()
+            .and_then(|d| resolve_dest_page_index(doc, d, page_id_to_index))
+            .or_else(|| {
+                let action = dict.get(b"A").ok()?;
+                let adict = doc.dereference(action).ok()?.1.as_dict().ok()?;
+                if adict.get(b"S").ok().and_then(|s| s.as_name().ok()) != Some(b"GoTo") {
+                    return None;
+                }
+                let d = adict.get(b"D").ok()?;
+                resolve_dest_page_index(doc, d, page_id_to_index)
+            });
+
+        if !title.is_empty() {
+            if let Some(pidx) = page_index {
+                out.push(PdfOutlineEntry {
+                    title,
+                    page_index: pidx,
+                    depth,
+                });
+            }
+        }
+
+        if depth < 4 {
+            if let Ok(first_child) = dict.get(b"First").and_then(|o| o.as_reference()) {
+                walk_outline_node(doc, first_child, depth + 1, page_id_to_index, visited, out);
+            }
+        }
+
+        cur = dict.get(b"Next").and_then(|o| o.as_reference()).ok();
+    }
+}
+
+/// Extract bounded, cycle-safe PDF `/Outlines` bookmarks as clickable TOC entries.
+pub fn extract_pdf_outline(
+    doc: &Document,
+    page_id_to_index: &HashMap<ObjectId, usize>,
+) -> Vec<PdfOutlineEntry> {
+    let Ok(catalog) = doc.catalog() else {
+        return Vec::new();
+    };
+    let Ok(outlines_ref) = catalog.get(b"Outlines").and_then(|o| o.as_reference()) else {
+        return Vec::new();
+    };
+    let Ok(outlines_dict) = doc.get_dictionary(outlines_ref) else {
+        return Vec::new();
+    };
+    let Ok(first_ref) = outlines_dict.get(b"First").and_then(|o| o.as_reference()) else {
+        return Vec::new();
+    };
+    let mut visited = HashSet::new();
+    let mut entries = Vec::new();
+    walk_outline_node(doc, first_ref, 0, page_id_to_index, &mut visited, &mut entries);
+    entries
+}
 
 fn parse_box_dims(doc: &Document, obj: &lopdf::Object) -> Option<(f32, f32)> {
     let resolved = doc.dereference(obj).ok()?.1;
@@ -121,12 +240,13 @@ pub fn clean_extracted_pdf_text(raw: &str) -> String {
 }
 
 /// Import a PDF from raw bytes into annotatable Omninotes pages via pure-Rust `lopdf`.
-pub fn import_pdf_bytes_with_progress<F>(
+pub fn import_pdf_bytes_with_outline<F>(
     bytes: &[u8],
     pdf_name: &str,
     pdf_file: Option<String>,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
-) -> Result<Vec<Page>, String>
+) -> Result<(Vec<Page>, Vec<PdfOutlineEntry>), String>
 where
     F: FnMut(usize, usize),
 {
@@ -149,8 +269,13 @@ where
     }
 
     let mut pages = Vec::with_capacity(page_map.len());
+    let mut page_id_to_index = HashMap::with_capacity(page_map.len());
     let total = page_map.len();
     for (idx, (&page_num, &page_id)) in page_map.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("CANCELLED".to_string());
+        }
+        page_id_to_index.insert(page_id, idx);
         if idx % 10 == 0 || idx + 1 == total {
             on_progress(idx + 1, total);
         }
@@ -190,7 +315,21 @@ where
         pages.push(page);
     }
 
-    Ok(pages)
+    let outline = extract_pdf_outline(&doc, &page_id_to_index);
+    Ok((pages, outline))
+}
+
+#[cfg(test)]
+pub fn import_pdf_bytes_with_progress<F>(
+    bytes: &[u8],
+    pdf_name: &str,
+    pdf_file: Option<String>,
+    on_progress: F,
+) -> Result<Vec<Page>, String>
+where
+    F: FnMut(usize, usize),
+{
+    import_pdf_bytes_with_outline(bytes, pdf_name, pdf_file, None, on_progress).map(|(p, _)| p)
 }
 
 #[cfg(test)]
@@ -204,9 +343,11 @@ pub enum PdfImportUpdate {
         total: usize,
         filename: String,
     },
+    Cancelled,
     Finished {
         into_current_notebook: bool,
         title: String,
+        outline: Vec<PdfOutlineEntry>,
         result: Result<Vec<Page>, String>,
     },
 }
@@ -215,17 +356,28 @@ pub enum PdfImportUpdate {
 pub struct PdfImportWorker {
     tx: Sender<PdfImportUpdate>,
     rx: Receiver<PdfImportUpdate>,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl Default for PdfImportWorker {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx }
+        Self {
+            tx,
+            rx,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
 impl PdfImportWorker {
+    pub fn cancel(&self) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+    }
+
     pub fn start_import(&self, path: PathBuf, into_current_notebook: bool) {
+        self.cancel_flag.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.cancel_flag);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let title = path
@@ -239,16 +391,19 @@ impl PdfImportWorker {
                 filename: title.clone(),
             });
 
-            let result = (|| -> Result<Vec<Page>, String> {
+            let mut stored_file_for_cleanup: Option<String> = None;
+            let result = (|| -> Result<(Vec<Page>, Vec<PdfOutlineEntry>), String> {
                 let stored_pdf_file = store_pdf_copy(&path)?;
+                stored_file_for_cleanup = Some(stored_pdf_file.clone());
                 let resolved_path = resolve_pdf_path(&stored_pdf_file);
                 let bytes = std::fs::read(&path)
                     .map_err(|e| format!("Could not read PDF file: {e}"))?;
 
-                let mut pages = match import_pdf_bytes_with_progress(
+                let (mut pages, outline) = match import_pdf_bytes_with_outline(
                     &bytes,
                     &title,
                     Some(stored_pdf_file.clone()),
+                    Some(&cancel),
                     |cur, tot| {
                         let _ = tx.send(PdfImportUpdate::Progress {
                             current: cur,
@@ -257,7 +412,8 @@ impl PdfImportWorker {
                         });
                     },
                 ) {
-                    Ok(p) => p,
+                    Ok(res) => res,
+                    Err(err) if err == "CANCELLED" => return Err(err),
                     Err(lopdf_err) => {
                         if let Some(ref rp) = resolved_path {
                             let sizes = inspect_pdf_page_sizes(rp).map_err(|win_err| {
@@ -274,6 +430,16 @@ impl PdfImportWorker {
                             }
                             let mut fallback_pages = Vec::with_capacity(total);
                             for (idx, (orig_w, orig_h)) in sizes.into_iter().enumerate() {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err("CANCELLED".to_string());
+                                }
+                                if idx % 10 == 0 || idx + 1 == total {
+                                    let _ = tx.send(PdfImportUpdate::Progress {
+                                        current: idx + 1,
+                                        total,
+                                        filename: title.clone(),
+                                    });
+                                }
                                 let target_width = 820.0_f32;
                                 let aspect = (orig_h / orig_w.max(1.0)).clamp(0.4, 2.5);
                                 let target_height = (target_width * aspect).round();
@@ -296,12 +462,16 @@ impl PdfImportWorker {
                                 });
                                 fallback_pages.push(page);
                             }
-                            fallback_pages
+                            (fallback_pages, Vec::new())
                         } else {
                             return Err(lopdf_err);
                         }
                     }
                 };
+
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("CANCELLED".to_string());
+                }
 
                 if let Some(ref rp) = resolved_path {
                     if let Ok(sizes) = inspect_pdf_page_sizes(rp) {
@@ -318,14 +488,35 @@ impl PdfImportWorker {
                     }
                 }
 
-                Ok(pages)
+                Ok((pages, outline))
             })();
 
-            let _ = tx.send(PdfImportUpdate::Finished {
-                into_current_notebook,
-                title,
-                result,
-            });
+            match result {
+                Err(ref e) if e == "CANCELLED" => {
+                    if let Some(fname) = stored_file_for_cleanup {
+                        if let Some(p) = resolve_pdf_path(&fname) {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                    let _ = tx.send(PdfImportUpdate::Cancelled);
+                }
+                Ok((pages, outline)) => {
+                    let _ = tx.send(PdfImportUpdate::Finished {
+                        into_current_notebook,
+                        title,
+                        outline,
+                        result: Ok(pages),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(PdfImportUpdate::Finished {
+                        into_current_notebook,
+                        title,
+                        outline: Vec::new(),
+                        result: Err(err),
+                    });
+                }
+            }
         });
     }
 
@@ -417,5 +608,47 @@ mod tests {
         let cleaned = clean_extracted_pdf_text(noisy);
         assert!(cleaned.contains("my_value = 42"), "got: {cleaned}");
         assert!(cleaned.contains("First sentence.\n\nSecond paragraph"), "got: {cleaned}");
+    }
+
+    #[test]
+    fn import_cancel_flag_aborts_early_and_outlines_extract_cleanly() {
+        let p = Page::new("Ch1", PaperPattern::Blank, PaperTheme::White);
+        let pdf_bytes = export_notebook_to_pdf(&[p], "Cancel Test").expect("export");
+        let cancel = AtomicBool::new(true);
+        let err = import_pdf_bytes_with_outline(&pdf_bytes, "Test", None, Some(&cancel), |_, _| {})
+            .unwrap_err();
+        assert_eq!(err, "CANCELLED");
+
+        let mut doc = Document::load_mem(&pdf_bytes).expect("load");
+        let (&_num, &page_id) = doc.get_pages().iter().next().unwrap();
+        let mut ch_dict = lopdf::Dictionary::new();
+        ch_dict.set("Title", lopdf::Object::string_literal("Chapter 1"));
+        ch_dict.set(
+            "Dest",
+            lopdf::Object::Array(vec![
+                lopdf::Object::Reference(page_id),
+                lopdf::Object::Name(b"Fit".to_vec()),
+            ]),
+        );
+        let ch_id = doc.add_object(ch_dict);
+        let mut outlines_dict = lopdf::Dictionary::new();
+        outlines_dict.set("Type", lopdf::Object::Name(b"Outlines".to_vec()));
+        outlines_dict.set("First", lopdf::Object::Reference(ch_id));
+        outlines_dict.set("Last", lopdf::Object::Reference(ch_id));
+        let outlines_id = doc.add_object(outlines_dict);
+        let cat_id = doc.catalog().unwrap();
+        let _ = cat_id;
+        let root_ref = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        doc.get_object_mut(root_ref)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Outlines", outlines_id);
+        let mut map = HashMap::new();
+        map.insert(page_id, 0);
+        let outline = extract_pdf_outline(&doc, &map);
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].title, "Chapter 1");
+        assert_eq!(outline[0].page_index, 0);
     }
 }
