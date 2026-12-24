@@ -68,6 +68,7 @@ pub enum ToolbarAction {
     GoLibrary,
     SwitchTab(String),
     CloseTab(String),
+    CloseOtherTabs(String),
     ToggleSidebar,
     TogglePagesPanel,
     OpenAddPageModal,
@@ -102,12 +103,14 @@ pub enum ToolbarAction {
     ToggleTimeLapse,
     ToggleHistory,
     ExportPdf,
+    ExportCurrentPagePdf,
     ExportSvg,
     ExportPng,
     ExportMarkdown,
     ToggleMcp,
     ToggleAiSplit,
     OpenCommandPalette,
+    ShowShortcuts,
     ToggleFocusMode,
     AddCodeBlock,
 }
@@ -472,6 +475,7 @@ pub fn show_editor_header(
     auto_save_enabled: bool,
     dirty: bool,
     has_save_error: bool,
+    save_tooltip: &str,
     read_only_mode: bool,
     ruler_enabled: bool,
     zoom_window_open: bool,
@@ -479,7 +483,7 @@ pub fn show_editor_header(
     show_pages: bool,
     show_ai: bool,
     quick_colors: &mut [[u8; 4]; 3],
-    quick_sizes: &[f32; 3],
+    quick_sizes: &mut [f32; 3],
     custom_elements: &[CustomElement],
     state: &mut ToolbarUiState,
 ) -> (ToolbarAction, Vec<Rect>) {
@@ -574,17 +578,31 @@ pub fn show_editor_header(
                                     } else {
                                         nb.title.clone()
                                     };
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(tab_label).size(12.0).color(text_col),
-                                            )
-                                            .frame(false),
+                                    let tab_resp = ui.add(
+                                        egui::Button::new(
+                                            RichText::new(tab_label).size(12.0).color(text_col),
                                         )
-                                        .clicked()
-                                    {
+                                        .frame(false),
+                                    );
+                                    if tab_resp.clicked() {
                                         action = ToolbarAction::SwitchTab(nb.id.clone());
                                     }
+                                    if open_tabs.len() > 1 && tab_resp.middle_clicked() {
+                                        action = ToolbarAction::CloseTab(nb.id.clone());
+                                    }
+                                    tab_resp.context_menu(|ui| {
+                                        if open_tabs.len() > 1 {
+                                            if ui.button("Close Tab (Ctrl+W)").clicked() {
+                                                action = ToolbarAction::CloseTab(nb.id.clone());
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Close Other Tabs").clicked() {
+                                                action =
+                                                    ToolbarAction::CloseOtherTabs(nb.id.clone());
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
                                     if open_tabs.len() > 1
                                         && ui
                                             .add(
@@ -617,18 +635,18 @@ pub fn show_editor_header(
                     }
 
                     // Autosave / Save status pill
-                    let (save_lbl, save_col, save_tip) = if has_save_error {
-                        ("Save Err", DANGER, "Last save failed — click to retry (Ctrl+S)")
+                    let (save_lbl, save_col) = if has_save_error {
+                        ("Save Err", DANGER)
                     } else if dirty {
                         if auto_save_enabled {
-                            ("Saving...", WARN, "Changes queued for auto-save — click to save immediately (Ctrl+S)")
+                            ("Saving...", WARN)
                         } else {
-                            ("Save*", WARN, "Auto-save is off — click to save workspace (Ctrl+S)")
+                            ("Save*", WARN)
                         }
                     } else if auto_save_enabled {
-                        ("Saved", SUCCESS, "All changes auto-saved locally (Ctrl+S to force save)")
+                        ("Saved", SUCCESS)
                     } else {
-                        ("Save", ui.visuals().weak_text_color(), "Auto-save paused — click to save now (Ctrl+S)")
+                        ("Save", ui.visuals().weak_text_color())
                     };
                     if ui
                         .add(
@@ -636,7 +654,7 @@ pub fn show_editor_header(
                                 .frame(true)
                                 .corner_radius(CornerRadius::same(10)),
                         )
-                        .on_hover_text(save_tip)
+                        .on_hover_text(save_tooltip)
                         .clicked()
                     {
                         action = ToolbarAction::SaveNow;
@@ -873,19 +891,6 @@ pub fn show_editor_header(
                         state.close_popover();
                         state.show_export_popover = next;
                     }
-
-                    if icon_btn(
-                        ui,
-                        ToolIcon::AddPage,
-                        false,
-                        ui_theme,
-                        Vec2::new(28.0, 28.0),
-                        "Add Page (Ctrl+Shift+N)",
-                    )
-                    .clicked()
-                    {
-                        action = ToolbarAction::OpenAddPageModal;
-                    }
                 });
             });
         });
@@ -932,11 +937,11 @@ pub fn show_editor_header(
                                 1 => {
                                     // Illustrated Pen nib buttons
                                     for (pen, pen_tip) in [
-                                        (PenType::Ballpoint, "Ballpoint Pen"),
-                                        (PenType::Fountain, "Fountain Pen"),
-                                        (PenType::Calligraphy, "Calligraphy Pen"),
-                                        (PenType::Brush, "Brush Pen"),
-                                        (PenType::Highlighter, "Highlighter"),
+                                        (PenType::Ballpoint, "Ballpoint Pen (1)"),
+                                        (PenType::Fountain, "Fountain Pen (2)"),
+                                        (PenType::Calligraphy, "Calligraphy Pen (3)"),
+                                        (PenType::Brush, "Brush Pen (4)"),
+                                        (PenType::Highlighter, "Highlighter (5)"),
                                     ] {
                                         if icon_btn(
                                             ui,
@@ -957,8 +962,9 @@ pub fn show_editor_header(
 
                                     ui.separator();
 
-                                    // 3 stroke thickness preview buttons
-                                    for &sz in quick_sizes {
+                                    // 3 customizable stroke thickness preview buttons (right-click to save current size)
+                                    for sz_slot in quick_sizes.iter_mut() {
+                                        let sz = *sz_slot;
                                         let is_sz = (style.size - sz).abs() < 0.35;
                                         let (r, resp) =
                                             ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
@@ -977,8 +983,14 @@ pub fn show_editor_header(
                                             ],
                                             Stroke::new(stroke_w, ui.visuals().text_color()),
                                         );
-                                        if resp.on_hover_text(format!("Width {sz:.1}px")).clicked() {
+                                        let resp = resp.on_hover_text(format!(
+                                            "Width {sz:.1}px (right-click to save {:.1}px)",
+                                            style.size
+                                        ));
+                                        if resp.clicked() {
                                             style.size = sz;
+                                        } else if resp.secondary_clicked() {
+                                            *sz_slot = style.size.clamp(1.0, 28.0);
                                         }
                                     }
 
@@ -1270,7 +1282,7 @@ pub fn show_editor_header(
                         if tool_menu_row(
                             ui,
                             ToolIcon::Ruler,
-                            "Straightedge Ruler",
+                            "Straightedge Ruler (R)",
                             ruler_enabled,
                             ui_theme,
                         )
@@ -1282,7 +1294,7 @@ pub fn show_editor_header(
                         if tool_menu_row(
                             ui,
                             ToolIcon::ZoomBox,
-                            "Precision Zoom Box",
+                            "Precision Zoom Box (Ctrl+Shift+M)",
                             zoom_window_open,
                             ui_theme,
                         )
@@ -1341,6 +1353,7 @@ pub fn show_editor_header(
                         ui.set_width(pop_w - 20.0);
                         ui.label(RichText::new("Export").strong().size(12.0));
                         for (lbl, act) in [
+                            ("Export Current Page as PDF (.pdf)", ToolbarAction::ExportCurrentPagePdf),
                             ("Export Notebook as PDF (.pdf)", ToolbarAction::ExportPdf),
                             ("Export Page as PNG (.png)", ToolbarAction::ExportPng),
                             ("Export Page as SVG (.svg)", ToolbarAction::ExportSvg),
@@ -1464,6 +1477,10 @@ pub fn show_editor_header(
                         }
                         if ui.button("MCP Tools Hub").clicked() {
                             action = ToolbarAction::ToggleMcp;
+                            state.show_more_popover = false;
+                        }
+                        if ui.button("Keyboard Shortcuts (?)").clicked() {
+                            action = ToolbarAction::ShowShortcuts;
                             state.show_more_popover = false;
                         }
                     });
@@ -1595,9 +1612,21 @@ pub fn show_floating_undo_redo_pill(
     ctx: &egui::Context,
     canvas_rect: Rect,
     ui_theme: UiTheme,
-    can_undo: bool,
-    can_redo: bool,
+    undo_count: usize,
+    redo_count: usize,
 ) -> (Option<ToolbarAction>, Rect) {
+    let can_undo = undo_count > 0;
+    let can_redo = redo_count > 0;
+    let undo_tip = if can_undo {
+        format!("Undo (Ctrl+Z) — {undo_count} step{}", if undo_count == 1 { "" } else { "s" })
+    } else {
+        "Undo (Ctrl+Z)".to_string()
+    };
+    let redo_tip = if can_redo {
+        format!("Redo (Ctrl+Y) — {redo_count} step{}", if redo_count == 1 { "" } else { "s" })
+    } else {
+        "Redo (Ctrl+Y)".to_string()
+    };
     let mut act = None;
     let (cap_bg, cap_border) = capsule_colors(ui_theme);
     let area = egui::Area::new(egui::Id::new("goodnotes_undo_redo_pill"))
@@ -1624,7 +1653,7 @@ pub fn show_floating_undo_redo_pill(
                             ToolIcon::Undo,
                             if can_undo { 1.0 } else { 0.35 },
                         );
-                        if uresp.on_hover_text("Undo (Ctrl+Z)").clicked() && can_undo {
+                        if uresp.on_hover_text(undo_tip).clicked() && can_undo {
                             act = Some(ToolbarAction::Undo);
                         }
 
@@ -1635,7 +1664,7 @@ pub fn show_floating_undo_redo_pill(
                             ToolIcon::Redo,
                             if can_redo { 1.0 } else { 0.35 },
                         );
-                        if rresp.on_hover_text("Redo (Ctrl+Y)").clicked() && can_redo {
+                        if rresp.on_hover_text(redo_tip).clicked() && can_redo {
                             act = Some(ToolbarAction::Redo);
                         }
                     });

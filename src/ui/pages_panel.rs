@@ -7,7 +7,7 @@ use eframe::egui::{
 
 use crate::engine::ink::{build_stroke_ribbon, ribbon_to_egui_mesh, stroke_color_with_opacity};
 use crate::engine::pdf_render::PdfRenderWorker;
-use crate::model::{Page, PageGroup};
+use crate::model::{Page, PageGroup, PdfOutlineEntry};
 use crate::ui::icons::{paint_tool_icon, ToolIcon};
 use crate::ui::templates::paint_paper_template;
 use crate::ui::theme::{to_color32, ACCENT, DANGER, WARN};
@@ -33,6 +33,7 @@ pub struct PagesPanelState {
     pub new_group_color: [u8; 4],
     pub renaming_group_id: Option<String>,
     pub rename_group_buf: String,
+    pub dragging_page_idx: Option<usize>,
 }
 
 impl Default for PagesPanelState {
@@ -49,6 +50,7 @@ impl Default for PagesPanelState {
             new_group_color: GROUP_SWATCHES[0],
             renaming_group_id: None,
             rename_group_buf: String::new(),
+            dragging_page_idx: None,
         }
     }
 }
@@ -59,6 +61,7 @@ pub enum PagesPanelAction {
     DuplicatePage(usize),
     MoveUp(usize),
     MoveDown(usize),
+    MovePage { from: usize, to: usize },
     TogglePin(usize),
     DeletePage(usize),
     DeleteSelectedPages(Vec<usize>),
@@ -157,6 +160,7 @@ pub fn show_pages_panel(
     drawer_width: f32,
     pages: &[Page],
     page_groups: &[PageGroup],
+    pdf_outline: &[PdfOutlineEntry],
     active_index: usize,
     pdf_thumbs: &HashMap<(String, usize), TextureHandle>,
     pdf_renderer: &mut PdfRenderWorker,
@@ -431,6 +435,44 @@ pub fn show_pages_panel(
             }
 
             ui.add_space(6.0);
+            if !pdf_outline.is_empty() {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Contents ({})", pdf_outline.len()))
+                        .size(11.5)
+                        .strong(),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("pdf_outline_scroll")
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            for entry in pdf_outline {
+                                let indent = (entry.depth as f32 * 10.0).min(40.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(indent);
+                                    let is_cur = entry.page_index == active_index;
+                                    if ui
+                                        .selectable_label(
+                                            is_cur,
+                                            RichText::new(truncate(&entry.title, 22)).size(11.0),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{} (Page {})",
+                                            entry.title,
+                                            entry.page_index + 1
+                                        ))
+                                        .clicked()
+                                    {
+                                        action = PagesPanelAction::SelectPage(
+                                            entry.page_index.min(pages.len().saturating_sub(1)),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                });
+            }
             ui.separator();
             ui.add_space(4.0);
 
@@ -610,6 +652,7 @@ pub fn show_pages_panel(
                                                     pdf_thumbs,
                                                     pdf_renderer,
                                                     &mut state.new_tag_buf,
+                                                    &mut state.dragging_page_idx,
                                                     &mut action,
                                                 ) {
                                                     toggle_sel_id = Some(tid);
@@ -630,8 +673,11 @@ pub fn show_pages_panel(
                                         if let Some(tid) = draw_page_list_row(
                                             ui,
                                             p,
+                                            page_groups,
                                             *gcol,
                                             meta,
+                                            &mut state.new_tag_buf,
+                                            &mut state.dragging_page_idx,
                                             &mut action,
                                         ) {
                                             toggle_sel_id = Some(tid);
@@ -654,6 +700,11 @@ pub fn show_pages_panel(
                 if !state.selected_page_ids.remove(&tid) {
                     state.selected_page_ids.insert(tid);
                 }
+            }
+            if state.dragging_page_idx.is_some()
+                && ctx.input(|i| i.pointer.any_released() || !i.pointer.primary_down())
+            {
+                state.dragging_page_idx = None;
             }
         });
 
@@ -775,6 +826,7 @@ fn draw_page_thumb_card(
     pdf_thumbs: &HashMap<(String, usize), TextureHandle>,
     pdf_renderer: &mut PdfRenderWorker,
     new_tag_buf: &mut String,
+    dragging_idx: &mut Option<usize>,
     action: &mut PagesPanelAction,
 ) -> Option<String> {
     let mut toggle_sel: Option<String> = None;
@@ -802,8 +854,32 @@ fn draw_page_thumb_card(
 
             ui.vertical(|ui| {
                 ui.set_width(thumb_w);
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(thumb_w, thumb_h),
+                    egui::Sense::click_and_drag(),
+                );
+                if resp.drag_started() && !meta.select_mode {
+                    *dragging_idx = Some(meta.idx);
+                }
+                if let Some(from) = *dragging_idx {
+                    if from == meta.idx {
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(4),
+                            Stroke::new(2.0_f32, ACCENT.linear_multiply(0.6)),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if ui.rect_contains_pointer(rect) {
+                        ui.painter().line_segment(
+                            [Pos2::new(rect.left(), rect.top()), Pos2::new(rect.left(), rect.bottom())],
+                            Stroke::new(3.0_f32, ACCENT),
+                        );
+                        if ui.input(|i| i.pointer.any_released()) {
+                            *action = PagesPanelAction::MovePage { from, to: meta.idx };
+                            *dragging_idx = None;
+                        }
+                    }
+                }
                 let painter = ui.painter_at(rect);
                 paint_paper_template(&painter, rect, scale, page.pattern, page.theme, true);
 
@@ -902,6 +978,13 @@ fn draw_page_thumb_card(
                             .size(11.0)
                             .weak(),
                     );
+                    if let Some(first_tag) = page.tags.first() {
+                        ui.label(
+                            RichText::new(format!("#{}", truncate(first_tag, 5)))
+                                .size(9.0)
+                                .color(ACCENT),
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("...", |ui| {
                             draw_page_card_menu(ui, page, page_groups, &meta, new_tag_buf, action);
@@ -988,11 +1071,15 @@ fn draw_page_card_menu(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_page_list_row(
     ui: &mut egui::Ui,
     page: &Page,
+    page_groups: &[PageGroup],
     group_color: Option<[u8; 4]>,
     meta: ThumbCardMeta,
+    new_tag_buf: &mut String,
+    dragging_idx: &mut Option<usize>,
     action: &mut PagesPanelAction,
 ) -> Option<String> {
     let mut toggle_sel = None;
@@ -1008,7 +1095,7 @@ fn draw_page_list_row(
     } else {
         ui.visuals().widgets.noninteractive.bg_stroke
     };
-    egui::Frame::new()
+    let frame_resp = egui::Frame::new()
         .fill(ui.visuals().window_fill)
         .stroke(border)
         .corner_radius(CornerRadius::same(7))
@@ -1020,42 +1107,76 @@ fn draw_page_list_row(
                     if ui
                         .checkbox(
                             &mut checked,
-                            format!("{}. {}", meta.idx + 1, truncate(&page.title, 15)),
+                            format!("{}. {}", meta.idx + 1, truncate(&page.title, 14)),
                         )
                         .changed()
                     {
                         toggle_sel = Some(page.id.clone());
                     }
-                } else if ui
-                    .selectable_label(
-                        meta.is_active,
-                        format!("{}. {}", meta.idx + 1, truncate(&page.title, 18)),
-                    )
-                    .clicked()
-                {
-                    *action = PagesPanelAction::SelectPage(meta.idx);
+                } else {
+                    let lbl_resp = ui.add(
+                        egui::Button::new(
+                            RichText::new(format!("{}. {}", meta.idx + 1, truncate(&page.title, 15)))
+                                .strong(),
+                        )
+                        .frame(false)
+                        .sense(Sense::click_and_drag()),
+                    );
+                    if lbl_resp.drag_started() {
+                        *dragging_idx = Some(meta.idx);
+                    }
+                    if lbl_resp.clicked() {
+                        *action = PagesPanelAction::SelectPage(meta.idx);
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if meta.total_pages > 1
-                        && ui.small_button(RichText::new("x").color(DANGER)).clicked()
+                    ui.menu_button("...", |ui| {
+                        draw_page_card_menu(ui, page, page_groups, &meta, new_tag_buf, action);
+                    });
+                    if ui
+                        .small_button(RichText::new(if page.pinned { "★" } else { "☆" }).color(if page.pinned { WARN } else { ui.visuals().weak_text_color() }))
+                        .on_hover_text(if page.pinned { "Unpin page" } else { "Pin page" })
+                        .clicked()
                     {
-                        *action = PagesPanelAction::DeletePage(meta.idx);
-                    }
-                    if ui.small_button(if page.pinned { "*" } else { "o" }).clicked() {
                         *action = PagesPanelAction::TogglePin(meta.idx);
                     }
                 });
             });
-            ui.label(
-                RichText::new(format!(
-                    "{} - {} strokes",
-                    page.pattern.label(),
-                    page.strokes.len()
-                ))
-                .size(10.0)
-                .weak(),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} strokes",
+                        page.pattern.label(),
+                        page.strokes.len()
+                    ))
+                    .size(10.0)
+                    .weak(),
+                );
+                if let Some(first_tag) = page.tags.first() {
+                    ui.label(
+                        RichText::new(format!("#{}", truncate(first_tag, 8)))
+                            .size(9.5)
+                            .color(ACCENT),
+                    );
+                }
+            });
         });
+    if let Some(from) = *dragging_idx {
+        let r = frame_resp.response.rect;
+        if from != meta.idx && ui.rect_contains_pointer(r) {
+            ui.painter().line_segment(
+                [Pos2::new(r.left(), r.top()), Pos2::new(r.right(), r.top())],
+                Stroke::new(2.5_f32, ACCENT),
+            );
+            if ui.input(|i| i.pointer.any_released()) {
+                *action = PagesPanelAction::MovePage { from, to: meta.idx };
+                *dragging_idx = None;
+            }
+        }
+    }
+    frame_resp.response.context_menu(|ui| {
+        draw_page_card_menu(ui, page, page_groups, &meta, new_tag_buf, action);
+    });
     toggle_sel
 }
 
@@ -1139,6 +1260,7 @@ mod virtual_scroll_tests {
                                             &HashMap::new(),
                                             &mut renderer,
                                             &mut buf,
+                                            &mut None,
                                             &mut action,
                                         );
                                     }
@@ -1173,6 +1295,7 @@ mod virtual_scroll_tests {
                         draw_page_list_row(
                             ui,
                             &pages[0],
+                            &[],
                             Some([32, 94, 166, 255]),
                             ThumbCardMeta {
                                 idx: 0,
@@ -1182,6 +1305,8 @@ mod virtual_scroll_tests {
                                 total_pages: 2,
                                 compact_indent: true,
                             },
+                            &mut state.new_tag_buf,
+                            &mut None,
                             &mut action,
                         );
                     },
@@ -1215,5 +1340,55 @@ mod virtual_scroll_tests {
             header_measured <= header_computed + 0.51,
             "group header overflowed: measured={header_measured} computed={header_computed}"
         );
+    }
+
+    #[test]
+    fn drag_drop_page_card_emits_move_page() {
+        let ctx = egui::Context::default();
+        let pages = vec![
+            Page::new("One", crate::model::PaperPattern::Blank, crate::model::PaperTheme::White),
+            Page::new("Two", crate::model::PaperPattern::Blank, crate::model::PaperTheme::White),
+        ];
+        let mut state = PagesPanelState::default();
+        let mut renderer = PdfRenderWorker::default();
+        let thumbs = HashMap::new();
+
+        // Warm frame to compute layout rects
+        let _ = ctx.run(Default::default(), |ctx| {
+            let _ = show_pages_panel(ctx, 240.0, &pages, &[], &[], 0, &thumbs, &mut renderer, &mut state);
+        });
+
+        // Start drag from card 0 and release over card 1 (~x=150, y=110)
+        state.dragging_page_idx = Some(0);
+        let input = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(150.0, 110.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(150.0, 110.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut got_move = None;
+        let _ = ctx.run(input, |ctx| {
+            if let PagesPanelAction::MovePage { from, to } = show_pages_panel(
+                ctx,
+                240.0,
+                &pages,
+                &[],
+                &[],
+                0,
+                &thumbs,
+                &mut renderer,
+                &mut state,
+            ) {
+                got_move = Some((from, to));
+            }
+        });
+        assert_eq!(got_move, Some((0, 1)));
+        assert!(state.dragging_page_idx.is_none());
     }
 }

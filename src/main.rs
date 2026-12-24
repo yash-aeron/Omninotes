@@ -33,7 +33,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
-        persist_window: false,
+        persist_window: true,
         vsync: true,
         ..Default::default()
     };
