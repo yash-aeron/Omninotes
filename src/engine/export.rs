@@ -727,8 +727,8 @@ pub fn export_page_to_svg(page: &Page) -> String {
                 img_el.y,
                 img_el.width,
                 img_el.height,
-                layer.opacity.clamp(0.0, 1.0),
-                img_el.base64_data
+                img_el.base64_data,
+                layer.opacity.clamp(0.0, 1.0)
             );
         }
     }
@@ -818,13 +818,18 @@ pub fn export_page_to_svg(page: &Page) -> String {
     {
         let fill = hex_color(tb.color);
         let escaped = xml_escape(&tb.text);
+        let line_h = tb.font_size * 1.32;
+        let base_y = tb.y + tb.font_size;
         let _ = writeln!(
             svg,
-            "  <text x=\"{}\" y=\"{}\" fill=\"{fill}\" font-size=\"{}\" font-family=\"sans-serif\">{escaped}</text>",
-            tb.x,
-            tb.y + tb.font_size,
-            tb.font_size
+            "  <text x=\"{}\" y=\"{base_y}\" fill=\"{fill}\" font-size=\"{}\" font-family=\"sans-serif\">",
+            tb.x, tb.font_size
         );
+        for (i, line) in escaped.split('\n').enumerate() {
+            let dy = if i == 0 { 0.0 } else { line_h };
+            let _ = writeln!(svg, "    <tspan x=\"{}\" dy=\"{dy:.2}\">{line}</tspan>", tb.x);
+        }
+        svg.push_str("  </text>\n");
     }
 
     for cb in page
@@ -838,12 +843,17 @@ pub fn export_page_to_svg(page: &Page) -> String {
             "  <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"8\" fill=\"#0f172a\" />",
             cb.x, cb.y, cb.width, cb.height
         );
+        let text_x = cb.x + 12.0;
         let _ = writeln!(
             svg,
-            "  <text x=\"{}\" y=\"{}\" fill=\"#e2e8f0\" font-size=\"12\" font-family=\"monospace\">{escaped}</text>",
-            cb.x + 12.0,
+            "  <text x=\"{text_x}\" y=\"{}\" fill=\"#e2e8f0\" font-size=\"12\" font-family=\"monospace\">",
             cb.y + 24.0
         );
+        for (i, line) in escaped.split('\n').enumerate() {
+            let dy = if i == 0 { 0.0 } else { 16.0 };
+            let _ = writeln!(svg, "    <tspan x=\"{text_x}\" dy=\"{dy:.2}\">{line}</tspan>");
+        }
+        svg.push_str("  </text>\n");
     }
 
     svg.push_str("</svg>\n");
@@ -1061,7 +1071,12 @@ mod tests {
         assert!(!svg.contains("SECRET_TYPED_TEXT"), "hidden layer text leaked into SVG");
         assert!(!svg.contains("SECRET_TYPED_CODE"), "hidden layer code leaked into SVG");
         assert!(svg.contains("VISIBLE_NOTE"));
-        assert!(svg.contains("<image "), "SVG should embed visible images");
+        assert!(
+            svg.contains("href=\"data:image/png;base64,iVBORw0KGgo=\"")
+                && svg.contains("opacity=\"1.000\""),
+            "SVG image href and opacity attributes must not be swapped"
+        );
+        assert!(svg.contains("<tspan "), "SVG text/code should emit <tspan> lines");
         assert!(svg.contains("STICKY_NOTE"), "SVG should render stickers");
         assert!(svg.contains("TAPE (Click to Reveal)"), "SVG should render tape strips");
         assert!(svg.contains("y1=\"580\""), "Cornell summary line should be rendered");
