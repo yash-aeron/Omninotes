@@ -1,170 +1,250 @@
-# Omninotes
+<div align="center">
 
-Omninotes is a native Windows desktop note-taking, PDF annotation, and local AI workspace written in Pure Rust using `eframe`/`egui`, `tiny-skia`, `lopdf`, and Windows `Windows.Data.Pdf`. It compiles to a single standalone executable (`~12.8 MB`) with no Electron, Node.js, or WebView runtime overhead.
+<img src="assets/app-icon.png" width="84" alt="Omninotes" />
 
-**Latest Release:** [Omninotes v2.4.1](https://github.com/yash-aeron/Omninotes/releases/latest) | **License:** [MIT](LICENSE) | **Platform:** Windows 10/11 (x64)
+<h1>Omninotes</h1>
 
-![Omninotes Paper Light PDF editor showing Goodnotes-style illustrated toolbar, Pen sub-toolbar, and margin annotation](docs/screenshots/editor-light-pdf.png)
+<p><strong>Native Windows stylus notebook, PDF annotator, and local AI workspace in pure Rust.</strong></p>
 
-## Screenshots
+<p>
+  <a href="https://github.com/yash-aeron/Omninotes/releases/latest"><img src="https://img.shields.io/badge/release-v2.4.1-BC5215?style=flat-square" alt="Release v2.4.1" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20x64-1C1B1A?style=flat-square" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/built%20with-Rust-CE422B?style=flat-square" alt="Built with Rust" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4A7C59?style=flat-square" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/runtime-No%20Electron-5C5A55?style=flat-square" alt="No Electron" />
+</p>
+
+<p>
+  <a href="#features">Features</a> ·
+  <a href="#gallery">Gallery</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#local-ai">Local AI</a> ·
+  <a href="#keyboard-shortcuts">Shortcuts</a> ·
+  <a href="#build-from-source">Build</a>
+</p>
+
+</div>
+
+<p align="center">
+  <img src="docs/screenshots/editor-light-pdf.png" width="100%" alt="Omninotes Paper Light PDF editor showing toolbar, pen sub-toolbar, and margin annotations" />
+</p>
+
+---
+
+## Features
+
+Omninotes compiles to a single standalone Windows executable with no Electron, Node.js, or WebView runtime.
+
+### Stylus & Ink
+- **Variable-width ribbon ink** — Ballpoint, Fountain, Calligraphy, Brush, and translucent Highlighter with streamline smoothing and an HSV color wheel.
+- **Pen | Tablet mode toggle** — Always-visible segmented footer control to switch cleanly between stylus-only and mouse/touchpad input.
+- **Dual eraser & Draw and Hold** — Segment-splitting and whole-stroke erasers, optional scribble-to-erase, and `550 ms` hold-to-snap Lines, Circles, Rectangles, and Triangles (`Shift` to constrain).
+- **Unified lasso & canvas tools** — Select ink, text, code blocks, images, and stickers together to move, resize, recolor, duplicate, or delete. Includes a rotatable straightedge ruler, 2.4x Precision Zoom Writing Box, fading laser pointer, and active-recall Study Tape.
+
+### PDF Books & Export
+- **Native Windows PDF rendering** — In-process `Windows.Data.Pdf` rasterizer with LRU page/thumbnail caching, adjacent-page prefetching, and crisp zoomed rendering.
+- **Large-book import & TOC** — Cancelable background importer (up to 512 MB / 5,000 pages) with embedded `/Outlines` table-of-contents extraction and in-place legacy PDF relinking.
+- **Multi-format export** — Export full notebooks or selected page ranges as PDF (preserving backings, images, and vector ink), or single pages as SVG, PNG, and Markdown.
+
+### Library & Study
+- **Cloth-bound Library shelf** — Grid and List views with cover thumbnails, live search (`Ctrl+F`), sort controls, `#tag` chips, folder tabs, and a notebook properties modal.
+- **Pages drawer & search** — Drag-to-reorder thumbnails, collapsible page groups, PDF outline navigation, batch actions, `Go to Page #`, and `Ctrl+F` in-notebook search.
+- **Stationery & spaced repetition** — 11 paper templates across 5 page themes, Paper Light and Ink Dark UI themes, visual stickers picker, inline text and code blocks, and Leitner flashcards with keyboard review (`Space` / `1` / `2` / `3`).
+
+### Local AI & MCP
+- **Built-in local LLM support** — Manage `llama.cpp` GGUF models directly from the Assistant drawer or connect to Ollama and LM Studio over loopback.
+- **Streaming chat & canvas actions** — Token streaming with multi-turn memory, Stop/Clear controls, optional multimodal vision snapshots, collapsible page transcription, and 1-click stamp-to-page or flashcard creation.
+- **Built-in & external MCP tools** — Ships with `notes_search`, `notes_read_page`, `notes_create_page`, `calculator`, and SSRF-checked `web_fetch`, plus custom HTTP JSON-RPC MCP servers.
+
+### Storage & Privacy
+- **Crash-safe persistence** — Debounced atomic autosave (`Ctrl+S` anytime) with `.tmp`/`.bak` recovery, soft-delete Undo toast, and optional password-locked notebooks (100,000-round salted SHA-256).
+- **Local-first by default** — Stores data in `%APPDATA%\omninotes\Omninotes\data` (override with `OMNINOTES_DATA_DIR`), defaults AI requests to loopback hosts, and validates imported coordinates and XML/PDF strings.
+
+---
+
+## Gallery
 
 <table>
   <tr>
-    <td width="50%">
-      <strong>Notebook library in Paper Light with folders and custom logo</strong><br />
-      <img src="docs/screenshots/library.png" alt="Omninotes Paper Light notebook shelf displaying six cloth-bound notebooks, folder tabs, search bar, and custom O/N pencil logo" />
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/library.png" alt="Omninotes Paper Light Library shelf" /><br />
+      <sub><b>Library Shelf</b> — Cloth-bound notebooks, folders, search, sort, and tag chips</sub>
     </td>
-    <td width="50%">
-      <strong>Collapsible page groups and visual stickers picker</strong><br />
-      <img src="docs/screenshots/pages-and-stickers.png" alt="Omninotes virtualized Pages drawer showing color-coded collapsible page groups with PDF thumbnails alongside the 3-column Stickers and Elements picker" />
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/pages-and-stickers.png" alt="Pages drawer and stickers picker" /><br />
+      <sub><b>Pages & Stickers</b> — Collapsible page groups, thumbnails, and visual elements picker</sub>
     </td>
   </tr>
   <tr>
-    <td width="50%">
-      <strong>Ink Dark studio with 2.4x Precision Zoom Writing Box</strong><br />
-      <img src="docs/screenshots/editor-dark-annotated.png" alt="Omninotes Ink Dark studio with 2.4x Precision Zoom Writing Box magnifying a calculus equation and ink annotations at 1:1 fidelity" />
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/editor-dark-annotated.png" alt="Ink Dark studio with 2.4x Zoom Writing Box" /><br />
+      <sub><b>Ink Dark & Zoom Box</b> — 2.4x magnified writing box over PDF math annotations</sub>
     </td>
-    <td width="50%">
-      <strong>Local AI assistant powered by llama.cpp and Nanbeige 4.3</strong><br />
-      <img src="docs/screenshots/ai-assistant.png" alt="Omninotes Local AI Assistant connected to llama.cpp server on port 8081 running Nanbeige 4.3-3B GGUF summarizing the active PDF page" />
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/ai-assistant.png" alt="Local AI Assistant drawer" /><br />
+      <sub><b>Local AI Assistant</b> — Streaming local model chat alongside the active PDF page</sub>
     </td>
   </tr>
 </table>
 
-## Capabilities
+---
 
-### Stylus ink and annotation tools
-- **Variable-width ribbon ink engine:** Uses exponential moving average streamline smoothing and normal-vector offsets rendered as GPU triangle-strip meshes (`src/engine/ink.rs`).
-- **Brushes, color wheel, and dual-mode eraser:** Ballpoint, Fountain, Calligraphy, Brush, and translucent Highlighter paired with an HSV Color Wheel picker, Standard (segment-splitting) and Whole-Stroke erasers, and toggleable scribble-to-erase gestures.
-- **Draw and Hold snapping and unified lasso:** Hold at the end of a stroke (`550 ms`) to snap into a live adjustable Line, Circle, Rectangle, or Triangle; circle handwriting, typed text blocks, code blocks, images, or stickers with the dashed Lasso tool to move, proportionally resize via 4 corner handles, recolor, duplicate, or delete (`Delete`/`Backspace`).
-- **Study and presentation modes:** Active-recall Study Tape strips (click to hide or reveal), fading Laser Pointer, 2.4x Zoom Writing Box, rotatable straightedge ruler, auto-focused inline Text Boxes, 1-click Image insertion, Leitner spaced-repetition flashcards (`src/ui/flashcards.rs`), and 11 paper templates across 5 page themes.
+## Install
 
-### PDF rendering, large-book import, and selective export
-- **Native Windows PDF rasterizer:** Uses `Windows.Data.Pdf` in-process via WinRT (`InMemoryRandomAccessStream` in an STA worker thread) so embedded JPEG/Flate images, fonts, equations, and vector diagrams render crisply on both the editor canvas and page thumbnails. Maintains LRU caches of 16 full-resolution pages (`1400 px`) and 48 drawer thumbnails (`180 px`) with adjacent-page prefetching (`src/engine/pdf_render.rs`).
-- **Large-book background importer:** Parses PDFs up to `512 MB` and `5,000` pages on a worker thread via `lopdf`, resolving inherited `MediaBox`, `CropBox`, and `Rotate` attributes and falling back to native Windows page sizing if a PDF uses XRef quirks (`src/engine/pdf.rs`).
-- **In-place legacy PDF relinking:** Notebooks created before file-backed PDF caching show an inline **Relink Source PDF...** banner on the page so you can link the original `.pdf` file without losing existing strokes, tags, or bookmarks.
-- **Export formats:** Export full notebooks or multi-page selections (`Select` -> `Export PDF`) as PDFs preserving rendered PDF page backings, pasted images, and vector ink annotations (`src/engine/export.rs`), or export single pages to SVG, PNG (`src/engine/raster.rs`), and Markdown.
+Download prebuilt Windows x64 binaries from the [latest release](https://github.com/yash-aeron/Omninotes/releases/latest):
 
-### Workspace layout and theme system
-- **Two-row Goodnotes-style header and illustrated icons:** Row 1 holds Library navigation, notebook tabs, page title, live `Saved` / `Saving...` autosave pill, and Add Page; Row 2 provides 4x-supersampled illustrated PNG icons (`assets/icons/`) for Lasso, Pen, Eraser, Text, Visual Stickers, Image, Shapes, Study Tape, Laser, Hand, and Tools alongside Export and Overflow popovers (`src/ui/toolbar.rs`, `src/ui/icons.rs`).
-- **Visual Stickers & Elements picker:** Dedicated 3-column miniature visual grid popover for sticky notes, badges (`IMPORTANT`, `TO-DO`, `EXAM TIP`, `KEY IDEA`), checklist boxes, stars, callouts, and saved custom elements (`src/ui/toolbar.rs`).
-- **Editorial theme pair:** Defaults to Paper Light (`#FFFCF0` primary, `#F2F0E5` secondary, `#BC5215` terracotta accent) and includes Ink Dark (`#100F0F` primary, `#1C1B1A` secondary, `#DA702C` accent) using Windows `Segoe UI`, `Georgia`, and `Cascadia Mono` typography (`src/ui/theme.rs`).
-- **Virtualized pages drawer with collapsible groups:** Displays Grid, List, and Bookmarked views for multi-hundred-page books, auto-grouped PDF book sets, browser-style collapsible `PageGroup` headers, batch multi-page `Group`, `Export PDF`, and `Delete` actions, a `Go to Page #` jump box, and password-locked notebooks using 100,000-round salted SHA-256 hashes (`src/ui/pages_panel.rs`).
+| File | Description |
+| :--- | :--- |
+| `Omninotes-2.4.1-windows-x64.zip` | Portable archive with `Omninotes.exe`, `README.md`, and `LICENSE` |
+| `Omninotes-2.4.1-windows-x64.exe` | Standalone executable |
+| `SHA256SUMS.txt` | SHA-256 checksums for verification |
 
-### Local AI (`llama.cpp` + Ollama) and MCP hub
-- **First-class `llama.cpp` GGUF launcher & auto-detection:** Auto-discovers `llama-server` and local `.gguf` models (such as Nanbeige 4.3), lets you start/stop `llama-server` directly from the Assistant drawer, scans `:8081`, `:8080`, `:11434`, and `:1234` via **Auto-Detect**, and uses explicit `127.0.0.1` loopback routing with transparent text-only fallback for non-vision GGUF models (`src/engine/ollama.rs`, `src/ui/ai_panel.rs`).
-- **Editable model selector and vision OCR:** Pick discovered local models from the dropdown or type custom model names directly, attach a canvas raster PNG snapshot for multimodal models (`moondream`, `llava`), inspect extracted PDF/ink notes inside the scrollable collapsible **Page Transcription** section, and stamp responses onto the canvas or convert Q&A output into flashcards.
-- **Built-in and external MCP tools:** Includes local `notes_search`, `notes_read_page`, `notes_create_page`, recursive-descent `calculator`, and SSRF-checked `web_fetch` tools, plus external HTTP JSON-RPC MCP server configuration (`src/engine/mcp.rs`).
-
-### Security and storage guarantees
-- **Retry-safe crash-proof autosave:** Debounces automatic saves (`~0.5 s` after edits with automatic retry on transient failure and toggleable Auto-Save), supports immediate `Ctrl + S` or header-pill saves, and writes workspace JSON atomically via unique sibling `.tmp` files and `.bak` backups in `%APPDATA%\omninotes\Omninotes\data` (overrideable with `OMNINOTES_DATA_DIR`).
-- **Network and parser hardening:** Defaults AI requests to loopback hosts unless explicitly opted in, blocks RFC 1918/link-local/IMDS/loopback SSRF targets, disables automatic HTTP redirects, clamps imported coordinates and stroke counts, and sanitizes SVG/XML and PDF strings (`src/engine/security.rs`).
-
-## Architecture
-
-```text
-src/
-  main.rs               Application entry point and native window options
-  app.rs                Top-level state, event routing, background workers, shortcuts
-  model.rs              Core data structures (WorkspaceData, Notebook, Page, Stroke)
-  history.rs            Per-page undo/redo snapshot stack
-  engine/
-    ink.rs              Streamline smoothing, variable-width stroke ribbons, eraser hit tests
-    shapes.rs           Geometric shape snapping and scribble-erase recognition
-    lasso.rs            Freeform polygon hit testing and batch stroke transforms
-    pdf.rs              Async multi-hundred-page PDF importer and metadata extraction
-    pdf_render.rs       In-process Windows.Data.Pdf WinRT rasterizer worker
-    raster.rs           tiny-skia PNG rasterizer for export and vision snapshots
-    export.rs           Multi-page vector PDF, SVG, PNG, and Markdown exporters
-    ollama.rs           Ollama and OpenAI /v1 local LLM client
-    mcp.rs              Built-in tools and external HTTP JSON-RPC MCP client
-    storage.rs          Atomic .tmp/.bak workspace persistence and PDF cache resolution
-    security.rs         SHA-256 locking, SSRF filters, size caps, and input sanitization
-  ui/
-    theme.rs            Paper Light / Ink Dark Flexoki palette and font installation
-    motion.rs           Spring damping and easing curves for drawers and panels
-    icons.rs            4x-supersampled Goodnotes-style illustrated PNG icon cache
-    library.rs          Shelf Grid / List views, search, folder tabs, backup actions
-    toolbar.rs          Two-row docked editor header and downward tool popovers
-    canvas.rs           Interactive canvas, PDF texture rendering, ruler, zoom box
-    pages_panel.rs      Virtualized page thumbnails, outline, tags, selective PDF export
-    sidebar.rs          Notebook section navigation and template properties
-    ai_panel.rs         Local AI chat drawer, model picker, quick canvas actions
-    flashcards.rs       Leitner spaced-repetition review modal
-    modals.rs           Command palette, Add Page, MCP Hub, History, Layers, Time-lapse
-    templates.rs        11 procedural stationery templates across 5 page themes
-```
-
-## Download
-
-Prebuilt Windows x64 binaries and checksums are available on the [Releases page](https://github.com/yash-aeron/Omninotes/releases/latest):
-
-- `Omninotes-2.4.1-windows-x64.zip` (portable archive containing `Omninotes.exe`, `README.md`, and `LICENSE`)
-- `Omninotes-2.4.1-windows-x64.exe` (standalone executable)
-- `SHA256SUMS.txt` (SHA-256 verification file)
-
-Verify a downloaded file in PowerShell before running:
+Verify in PowerShell before running:
 
 ```powershell
 Get-FileHash .\Omninotes-2.4.1-windows-x64.zip -Algorithm SHA256
 ```
 
-## Build from source
+---
 
-### Prerequisites
-- Windows 10 or 11 (x64) with the Microsoft Visual C++ build tools
-- [Rust](https://www.rust-lang.org/) 1.80+ (`stable-x86_64-pc-windows-msvc`)
+## Local AI
 
-### Commands
+| Backend | Default Port | Notes |
+| :--- | :--- | :--- |
+| `llama.cpp` (`llama-server`) | `:8081` / `:8080` | Built-in GGUF launcher; auto-discovers models under `%USERPROFILE%\models` |
+| Ollama | `:11434` | Run `ollama serve` and pull a model (e.g. `llama3.2:1b` or `moondream`) |
+| LM Studio | `:1234` | Enable Local Server in LM Studio and select the preset |
 
-```powershell
-# Run unit tests
-cargo test
+**Quick setup:**
+1. Start any backend above (or point the built-in **llama.cpp GGUF Server** card at a local `.gguf` file).
+2. Open the **AI Assistant** button in the top toolbar (or run **Toggle Local AI Assistant** from `Ctrl+K`).
+3. Click **Auto-Detect** to load available models.
 
-# Run strict lint checks
-cargo clippy --all-targets -- -D warnings
+---
 
-# Run debug build
-cargo run
+## Keyboard Shortcuts
 
-# Build optimized standalone binary (target\release\omninotes.exe)
-cargo build --release
-```
+<details>
+<summary>Press <code>?</code> or <code>F1</code> anytime inside Omninotes — click to expand full reference</summary>
 
-## Local AI setup
+<br />
 
-1. Install or run any local AI server:
-   - **`llama.cpp` (`llama-server` / Nanbeige 4.3 GGUF):** Place your `.gguf` model under `%USERPROFILE%\models` or browse to it inside the Assistant drawer under **llama.cpp GGUF Server**, then click **Start Server** (or connect to an already-running `llama-server` on `http://127.0.0.1:8081` or `:8080`).
-   - **Ollama:** Run `ollama serve` and pull a model (for example `ollama pull llama3.2:1b` or `ollama pull moondream`), or click the **Ollama :11434** preset.
-   - **LM Studio:** Enable the local server and click **LM Studio :1234**.
-2. Click the Sparkles AI button in the top-left toolbar (or press `Ctrl + K` and select **Toggle Local AI Assistant**).
-3. Click **Auto-Detect** (or **Check**) to load available models.
-
-## Keyboard shortcuts
+#### Tools & Ink
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl + S` | Force save workspace immediately (also auto-saves ~0.5 s after edits) |
-| `Ctrl + K` | Open Command Palette |
-| `Ctrl + P` | Toggle Pages Drawer |
-| `Ctrl + B` | Toggle Notebooks & Sections Sidebar |
-| `Ctrl + Shift + N` | Add New Page with Stationery Template |
-| `Ctrl + Shift + M` | Toggle Precision Zoom Writing Box |
-| `Ctrl + Z` / `Ctrl + Y` | Undo / Redo |
-| `1` .. `5` | Select Ballpoint, Fountain, Calligraphy, Brush, or Highlighter |
-| `6` / `7` / `8` | Select Eraser, Lasso, or Shape tool |
-| `T` / `L` | Switch to Study Tape or Laser Pointer |
-| `Space` (hold) / Middle drag | Pan canvas |
-| Two-finger touchpad scroll | Pan canvas vertically and horizontally (`Shift + Wheel` pans horizontally) |
-| Two-finger horizontal swipe | Turn to previous or next page when page fits width |
-| Pinch / `Ctrl + Scroll` / `Ctrl + +` or `-` | Zoom canvas anchored at cursor |
-| `ArrowUp` / `ArrowDown` / `ArrowLeft` / `ArrowRight` | Pan canvas (hold `Shift` for faster steps) and turn pages at page edges |
-| `PageUp` / `PageDown` (`Alt + Left` / `Right`) | Jump to previous or next page |
-| `Home` / `End` (`Ctrl + Home` / `End`) | Scroll to top/bottom of page (or jump to first/last page with `Ctrl`) |
-| `Ctrl + 0` | Reset canvas zoom and pan |
-| `Esc` | Dismiss open modal or popover |
-| `F11` | Toggle Distraction-Free Focus Mode |
+| `1` – `5` | Ballpoint / Fountain / Calligraphy / Brush / Highlighter |
+| `6` or `E` | Toggle Eraser ↔ last pen |
+| `7` | Toggle Lasso ↔ last pen |
+| `8` | Shape tool (hold `Shift` to constrain) |
+| `P` / `H` / `T` / `L` | Pen / Hand / Study Tape / Laser Pointer |
+| `R` | Toggle Straightedge Ruler |
+| `[` / `]` | Decrease / increase tool size |
+| `Ctrl+Shift+M` | Precision Zoom Writing Box |
+
+#### Selection & Editing
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| `Ctrl+C` / `X` / `V` | Copy / Cut / Paste (images, text, ink) |
+| `Ctrl+D` | Duplicate selection (or page) |
+| `Ctrl+A` | Select all on unlocked layers |
+| `Delete` / `Backspace` | Delete selected items |
+| `Esc` | Exit text edit / clear selection / close modal |
+
+#### Navigation & Zoom
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+F` | Find in current notebook |
+| `Ctrl+K` | Command Palette |
+| `Ctrl+P` / `Ctrl+B` | Toggle Pages drawer / Sidebar |
+| `PgUp` / `PgDn` (`Alt+Left` / `Right`) | Previous / next page |
+| `Ctrl+Home` / `Ctrl+End` | First / last page |
+| `Arrows` (`+Shift`) | Pan canvas / turn page at edge |
+| `Ctrl` + `+` / `-` / `0` | Zoom in / out / reset |
+
+#### Workspace & Study
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+S` | Save workspace now |
+| `Ctrl+Shift+N` | Add new page with template |
+| `Ctrl+W` / `Ctrl+Shift+T` | Close tab / reopen closed tab |
+| `Ctrl+Tab` | Cycle open notebook tabs |
+| `F11` | Toggle Focus Mode |
+| `?` or `F1` | Toggle shortcuts guide |
+| `Space` / `1` / `2` / `3` | Flashcards: flip / Again / Good / Easy |
+
+</details>
+
+---
+
+## Build from Source
+
+Requires **Windows 10/11 (x64)** with Microsoft Visual C++ build tools and **Rust 1.80+** (`stable-x64-pc-windows-msvc`).
+
+```powershell
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+```
+
+The optimized binary is written to `target\release\omninotes.exe`.
+
+---
+
+## Architecture & Security
+
+<details>
+<summary>Click to expand source layout and security notes</summary>
+
+<br />
+
+```text
+src/
+  main.rs               Entry point and native window options
+  app.rs                Top-level state, event routing, workers, shortcuts
+  model.rs              Core data model (WorkspaceData, Notebook, Page, Stroke)
+  history.rs            Per-page undo/redo snapshot stack
+  engine/
+    ink.rs              Streamline smoothing, ribbon meshes, eraser hit tests
+    shapes.rs           Geometric shape snapping and scribble-erase recognition
+    lasso.rs            Freeform polygon hit testing and batch transforms
+    pdf.rs              Async PDF importer, TOC outlines, metadata extraction
+    pdf_render.rs       In-process Windows.Data.Pdf WinRT rasterizer worker
+    raster.rs           tiny-skia PNG rasterizer for export and vision snapshots
+    export.rs           Multi-page PDF, SVG, PNG, and Markdown exporters
+    ollama.rs           llama.cpp, Ollama, and OpenAI-compatible /v1 client
+    mcp.rs              Built-in tools and external HTTP JSON-RPC MCP client
+    storage.rs          Atomic .tmp/.bak persistence and PDF cache resolution
+    security.rs         SHA-256 locking, SSRF filters, size caps, sanitization
+  ui/
+    theme.rs            Paper Light / Ink Dark palettes and font setup
+    motion.rs           Spring damping and easing curves for drawers/panels
+    icons.rs            4x-supersampled illustrated PNG icon cache
+    library.rs          Shelf Grid / List views, search, sort, tags, properties
+    toolbar.rs          Two-row editor header, popovers, Pen | Tablet toggle
+    canvas.rs           Interactive canvas, PDF textures, ruler, zoom box
+    pages_panel.rs      Virtualized thumbnails, drag-reorder, TOC, tags, export
+    sidebar.rs          Notebook sections and template properties
+    ai_panel.rs         Local AI chat drawer, model picker, quick actions
+    flashcards.rs       Leitner spaced-repetition review modal
+    modals.rs           Command palette, shortcuts, Add Page, MCP, layers, history
+    templates.rs        11 procedural stationery templates across 5 themes
+```
+
+**Security guarantees:**
+- Atomic workspace writes via unique sibling `.tmp` files and `.bak` recovery backups.
+- Loopback-only AI defaults unless explicitly opted in; SSRF filtering blocks RFC 1918, link-local, IMDS, and loopback `web_fetch` targets with automatic redirects disabled.
+- Notebook passwords use 100,000-round salted SHA-256 hashes.
+- Imported coordinates, stroke counts, XML/SVG output, and PDF strings are clamped and sanitized.
+
+</details>
+
+---
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
