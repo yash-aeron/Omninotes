@@ -42,6 +42,8 @@ pub enum AiPanelAction {
     BrowseLlamaServerExe,
     RunMode(AiMode),
     SendPrompt(String),
+    CancelRequest,
+    ClearChat,
     StampTextToCanvas(String),
     ImportFlashcardsFromText(String),
     OpenMcpHub,
@@ -63,6 +65,7 @@ pub fn show_ai_panel(
     ctx: &egui::Context,
     drawer_width: f32,
     page: &mut Page,
+    context_summary: &str,
     ollama_host: &mut String,
     allow_remote_ollama: &mut bool,
     llama_server_path: &str,
@@ -96,6 +99,14 @@ pub fn show_ai_panel(
                     }
                     if ui.add(egui::Button::new("MCP").frame(false)).clicked() {
                         action = AiPanelAction::OpenMcpHub;
+                    }
+                    if !state.messages.is_empty()
+                        && ui
+                            .add(egui::Button::new("Clear").frame(false))
+                            .on_hover_text("Clear chat history")
+                            .clicked()
+                    {
+                        action = AiPanelAction::ClearChat;
                     }
                 });
             });
@@ -273,6 +284,7 @@ pub fn show_ai_panel(
                 &mut state.include_canvas_snapshot,
                 "Attach canvas ink snapshot (Vision OCR)",
             );
+            ui.label(RichText::new(context_summary).size(10.5).weak());
 
             ui.add_space(4.0);
             ui.separator();
@@ -315,7 +327,7 @@ pub fn show_ai_panel(
                                         ui.label(RichText::new(m).size(10.0).weak());
                                     }
                                 });
-                                ui.label(&msg.content);
+                                ui.add(egui::Label::new(&msg.content).wrap().selectable(true));
                                 if !msg.is_user {
                                     ui.horizontal_wrapped(|ui| {
                                         if ui.small_button("Copy").clicked() {
@@ -341,23 +353,44 @@ pub fn show_ai_panel(
             ui.separator();
 
             ui.horizontal(|ui| {
-                let enter = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut state.prompt_input)
-                            .hint_text("Ask about this page or handwritten notes...")
-                            .desired_width(ui.available_width() - 64.0),
-                    )
-                    .lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let edit_w = (ui.available_width() - 68.0).max(80.0);
+                let prompt_id = egui::Id::new("ai_panel_prompt_input");
+                let prompt_focused = ctx.memory(|m| m.focused() == Some(prompt_id));
+                let enter_send = prompt_focused
+                    && !state.is_busy
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
 
-                let send_clicked = ui
-                    .add_enabled(
-                        !state.is_busy && !state.prompt_input.trim().is_empty(),
-                        egui::Button::new(RichText::new("Send").color(Color32::WHITE)).fill(ACCENT),
-                    )
-                    .clicked();
+                ui.add(
+                    egui::TextEdit::multiline(&mut state.prompt_input)
+                        .id(prompt_id)
+                        .desired_rows(2)
+                        .hint_text("Ask about this page... (Enter sends, Shift+Enter newline)")
+                        .desired_width(edit_w),
+                );
 
-                if (enter || send_clicked) && !state.prompt_input.trim().is_empty() && !state.is_busy
+                let mut send_clicked = false;
+                if state.is_busy {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Stop").color(Color32::WHITE))
+                                .fill(DANGER),
+                        )
+                        .on_hover_text("Stop generating")
+                        .clicked()
+                    {
+                        action = AiPanelAction::CancelRequest;
+                    }
+                } else {
+                    send_clicked = ui
+                        .add_enabled(
+                            !state.prompt_input.trim().is_empty(),
+                            egui::Button::new(RichText::new("Send").color(Color32::WHITE))
+                                .fill(ACCENT),
+                        )
+                        .clicked();
+                }
+
+                if (enter_send || send_clicked) && !state.prompt_input.trim().is_empty() && !state.is_busy
                 {
                     let prompt = state.prompt_input.trim().to_string();
                     state.prompt_input.clear();

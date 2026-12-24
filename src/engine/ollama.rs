@@ -1,6 +1,10 @@
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -73,6 +77,7 @@ pub enum OllamaRequest {
         allow_remote: bool,
         model: String,
         prompt: String,
+        history: Vec<ChatMessage>,
         image_base64: Option<String>,
         is_transcription: bool,
     },
@@ -84,6 +89,13 @@ pub enum OllamaResponse {
         models: Vec<String>,
         detected_host: Option<String>,
         error: Option<String>,
+    },
+    StreamToken {
+        token: String,
+    },
+    StreamFinished {
+        model: String,
+        is_transcription: bool,
     },
     Generated {
         model: String,
@@ -101,12 +113,6 @@ struct TagsResponse {
 #[derive(Debug, Deserialize)]
 struct TagModel {
     name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GenerateResponse {
-    response: Option<String>,
-    error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,7 +190,24 @@ pub fn parse_models_response(bytes: &[u8]) -> Result<Vec<String>, String> {
     Err("Unrecognized local AI models response (expected Ollama /api/tags or OpenAI /v1/models)".to_string())
 }
 
-fn build_openai_chat_body(model: &str, prompt: &str, image_base64: Option<&str>) -> serde_json::Value {
+fn build_openai_chat_body_with_history(
+    model: &str,
+    prompt: &str,
+    history: &[ChatMessage],
+    image_base64: Option<&str>,
+    stream: bool,
+) -> serde_json::Value {
+    let mut messages: Vec<serde_json::Value> = Vec::new();
+    let keep = history.len().saturating_sub(6);
+    for msg in &history[keep..] {
+        if msg.content.trim().is_empty() {
+            continue;
+        }
+        messages.push(serde_json::json!({
+            "role": if msg.is_user { "user" } else { "assistant" },
+            "content": msg.content,
+        }));
+    }
     let content = if let Some(img) = image_base64 {
         serde_json::json!([
             { "type": "text", "text": prompt },
@@ -193,11 +216,69 @@ fn build_openai_chat_body(model: &str, prompt: &str, image_base64: Option<&str>)
     } else {
         serde_json::json!(prompt)
     };
+    messages.push(serde_json::json!({ "role": "user", "content": content }));
     serde_json::json!({
         "model": model,
-        "messages": [{ "role": "user", "content": content }],
-        "stream": false
+        "messages": messages,
+        "stream": stream
     })
+}
+
+pub fn parse_sse_delta_line(line: &str) -> Option<Result<Option<String>, String>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return None;
+    }
+    let data = trimmed.strip_prefix("data:")?.trim();
+    if data == "[DONE]" {
+        return Some(Ok(None));
+    }
+    let val: serde_json::Value = match serde_json::from_str(data) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(format!("SSE decode error: {e}"))),
+    };
+    if let Some(err) = val.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()) {
+        return Some(Err(err.to_string()));
+    }
+    let delta = val
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("delta"));
+    let tok = delta
+        .and_then(|d| d.get("content"))
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            delta
+                .and_then(|d| d.get("reasoning_content"))
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+        });
+    Some(Ok(tok.map(|s| s.to_string())))
+}
+
+pub fn parse_ollama_ndjson_line(line: &str) -> Option<Result<(Option<String>, bool), String>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val: serde_json::Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(format!("NDJSON decode error: {e}"))),
+    };
+    if let Some(err) = val.get("error").and_then(|e| e.as_str()) {
+        return Some(Err(err.to_string()));
+    }
+    let tok = val
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|s| s.as_str())
+        .or_else(|| val.get("response").and_then(|s| s.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let done = val.get("done").and_then(|d| d.as_bool()).unwrap_or(false);
+    Some(Ok((tok, done)))
 }
 
 fn check_models_with_agent(agent: &ureq::Agent, base: &str) -> OllamaResponse {
@@ -344,72 +425,104 @@ pub fn parse_openai_chat_reply(bytes: &[u8]) -> Result<String, String> {
     Ok(text.trim().to_string())
 }
 
-fn generate_with_agent(
+#[allow(clippy::too_many_arguments)]
+fn generate_streaming_with_agent(
     agent: &ureq::Agent,
     base: &str,
     model: String,
     prompt: &str,
+    history: &[ChatMessage],
     image_base64: Option<String>,
     is_transcription: bool,
-) -> OllamaResponse {
+    cancel: &AtomicBool,
+    tx_res: &Sender<OllamaResponse>,
+) {
     let base_norm = normalize_local_loopback(base);
     let base_trimmed = base_norm.trim_end_matches('/');
     let use_openai = is_openai_compat_url(base_trimmed);
     let openai_first = prefers_openai_first(base_trimmed);
 
     if !openai_first {
-        let url = format!("{base_trimmed}/api/generate");
-        let mut body = serde_json::json!({
-            "model": &model,
-            "prompt": prompt,
-            "stream": false,
-        });
-        if let Some(ref img) = image_base64 {
-            body["images"] = serde_json::json!([img]);
+        let url = format!("{base_trimmed}/api/chat");
+        let mut messages: Vec<serde_json::Value> = Vec::new();
+        let keep = history.len().saturating_sub(6);
+        for msg in &history[keep..] {
+            if msg.content.trim().is_empty() {
+                continue;
+            }
+            messages.push(serde_json::json!({
+                "role": if msg.is_user { "user" } else { "assistant" },
+                "content": msg.content,
+            }));
         }
+        let mut user_msg = serde_json::json!({ "role": "user", "content": prompt });
+        if let Some(ref img) = image_base64 {
+            user_msg["images"] = serde_json::json!([img]);
+        }
+        messages.push(user_msg);
+        let body = serde_json::json!({
+            "model": &model,
+            "messages": messages,
+            "stream": true,
+        });
         match agent.post(&url).send_json(body) {
             Ok(resp) => {
-                match read_bounded_bytes(resp.into_reader(), MAX_OLLAMA_RESPONSE_BYTES).and_then(|b| {
-                    serde_json::from_slice::<GenerateResponse>(&b)
-                        .map_err(|e| format!("Decode error: {e}"))
-                }) {
-                    Ok(parsed) => {
-                        if let Some(err) = parsed.error {
-                            return OllamaResponse::Generated {
-                                model,
-                                reply: String::new(),
-                                is_transcription,
-                                error: Some(err),
-                            };
-                        }
-                        return OllamaResponse::Generated {
+                let reader = BufReader::new(resp.into_reader());
+                let mut total_bytes = 0usize;
+                for line_res in reader.lines() {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = tx_res.send(OllamaResponse::StreamFinished {
                             model,
-                            reply: parsed.response.unwrap_or_default().trim().to_string(),
                             is_transcription,
-                            error: None,
-                        };
+                        });
+                        return;
                     }
-                    Err(err) => {
-                        return OllamaResponse::Generated {
-                            model,
-                            reply: String::new(),
-                            is_transcription,
-                            error: Some(err),
-                        };
+                    let Ok(line) = line_res else {
+                        break;
+                    };
+                    if let Some(parsed) = parse_ollama_ndjson_line(&line) {
+                        match parsed {
+                            Ok((Some(tok), done)) => {
+                                total_bytes += tok.len();
+                                if total_bytes > MAX_OLLAMA_RESPONSE_BYTES {
+                                    break;
+                                }
+                                let _ = tx_res.send(OllamaResponse::StreamToken { token: tok });
+                                if done {
+                                    break;
+                                }
+                            }
+                            Ok((None, true)) => break,
+                            Ok((None, false)) => {}
+                            Err(err) => {
+                                let _ = tx_res.send(OllamaResponse::Generated {
+                                    model,
+                                    reply: String::new(),
+                                    is_transcription,
+                                    error: Some(err),
+                                });
+                                return;
+                            }
+                        }
                     }
                 }
+                let _ = tx_res.send(OllamaResponse::StreamFinished {
+                    model,
+                    is_transcription,
+                });
+                return;
             }
-            // Fall through to OpenAI `/v1/chat/completions` when Ollama route returns 404/405.
             Err(ureq::Error::Status(404 | 405, _)) => {}
             Err(e) => {
-                return OllamaResponse::Generated {
+                let _ = tx_res.send(OllamaResponse::Generated {
                     model,
                     reply: String::new(),
                     is_transcription,
                     error: Some(format!(
                         "Could not reach local AI at {base_trimmed} ({e}). Start llama.cpp server or Ollama."
                     )),
-                };
+                });
+                return;
             }
         }
     }
@@ -419,45 +532,69 @@ fn generate_with_agent(
     } else {
         format!("{base_trimmed}/v1/chat/completions")
     };
-    let chat_body = build_openai_chat_body(&model, prompt, image_base64.as_deref());
-    match agent.post(&chat_url).send_json(chat_body) {
-        Ok(resp) => match read_bounded_bytes(resp.into_reader(), MAX_OLLAMA_RESPONSE_BYTES)
-            .and_then(|b| parse_openai_chat_reply(&b))
-        {
-            Ok(reply) => OllamaResponse::Generated {
-                model,
-                reply,
-                is_transcription,
-                error: None,
-            },
-            Err(err) => OllamaResponse::Generated {
-                model,
-                reply: String::new(),
-                is_transcription,
-                error: Some(err),
-            },
-        },
-        // Text-only GGUF models (e.g. Nanbeige 4.3 without mmproj) return 400/422/500 on image_url content.
-        // Fall back transparently to text-only prompt so quick actions & chat still succeed cleanly.
-        Err(ureq::Error::Status(400 | 422 | 500, _)) if image_base64.is_some() => {
-            let text_only_body = build_openai_chat_body(&model, prompt, None);
-            match agent.post(&chat_url).send_json(text_only_body) {
-                Ok(resp) => match read_bounded_bytes(resp.into_reader(), MAX_OLLAMA_RESPONSE_BYTES)
-                    .and_then(|b| parse_openai_chat_reply(&b))
-                {
-                    Ok(reply) => OllamaResponse::Generated {
-                        model,
-                        reply,
-                        is_transcription,
-                        error: None,
-                    },
-                    Err(err) => OllamaResponse::Generated {
-                        model,
-                        reply: String::new(),
-                        is_transcription,
-                        error: Some(err),
-                    },
-                },
+    let send_openai = |img: Option<&str>| -> Result<OllamaResponse, Box<ureq::Error>> {
+        let chat_body = build_openai_chat_body_with_history(&model, prompt, history, img, true);
+        let resp = agent.post(&chat_url).send_json(chat_body).map_err(Box::new)?;
+        let content_type = resp.content_type().to_ascii_lowercase();
+        if content_type.contains("application/json") {
+            return match read_bounded_bytes(resp.into_reader(), MAX_OLLAMA_RESPONSE_BYTES)
+                .and_then(|b| parse_openai_chat_reply(&b))
+            {
+                Ok(reply) => Ok(OllamaResponse::Generated {
+                    model: model.clone(),
+                    reply,
+                    is_transcription,
+                    error: None,
+                }),
+                Err(err) => Ok(OllamaResponse::Generated {
+                    model: model.clone(),
+                    reply: String::new(),
+                    is_transcription,
+                    error: Some(err),
+                }),
+            };
+        }
+        let reader = BufReader::new(resp.into_reader());
+        let mut total_bytes = 0usize;
+        for line_res in reader.lines() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(line) = line_res else {
+                break;
+            };
+            if let Some(parsed) = parse_sse_delta_line(&line) {
+                match parsed {
+                    Ok(Some(tok)) => {
+                        total_bytes += tok.len();
+                        if total_bytes > MAX_OLLAMA_RESPONSE_BYTES {
+                            break;
+                        }
+                        let _ = tx_res.send(OllamaResponse::StreamToken { token: tok });
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        return Ok(OllamaResponse::Generated {
+                            model: model.clone(),
+                            reply: String::new(),
+                            is_transcription,
+                            error: Some(err),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(OllamaResponse::StreamFinished {
+            model: model.clone(),
+            is_transcription,
+        })
+    };
+
+    let outcome = match send_openai(image_base64.as_deref()) {
+        Ok(res) => res,
+        Err(err_box) if matches!(*err_box, ureq::Error::Status(400 | 422 | 500, _)) && image_base64.is_some() => {
+            match send_openai(None) {
+                Ok(res) => res,
                 Err(e) => OllamaResponse::Generated {
                     model,
                     reply: String::new(),
@@ -476,18 +613,22 @@ fn generate_with_agent(
                 "Could not reach local AI at {chat_url} ({e}). Check the server URL and loaded model name."
             )),
         },
-    }
+    };
+    let _ = tx_res.send(outcome);
 }
 
 pub struct OllamaClient {
     tx_req: Sender<OllamaRequest>,
     rx_res: Receiver<OllamaResponse>,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl OllamaClient {
     pub fn spawn() -> Self {
         let (tx_req, rx_req) = mpsc::channel::<OllamaRequest>();
         let (tx_res, rx_res) = mpsc::channel::<OllamaResponse>();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel_flag);
 
         std::thread::spawn(move || {
             let probe_agent = ureq::AgentBuilder::new()
@@ -528,33 +669,46 @@ impl OllamaClient {
                         allow_remote,
                         model,
                         prompt,
+                        history,
                         image_base64,
                         is_transcription,
                     } => {
                         let norm = normalize_local_loopback(&host);
-                        let res = match validate_ollama_host(&norm, allow_remote) {
-                            Ok(base) => generate_with_agent(
+                        match validate_ollama_host(&norm, allow_remote) {
+                            Ok(base) => generate_streaming_with_agent(
                                 &gen_agent,
                                 &base,
                                 model,
                                 &prompt,
+                                &history,
                                 image_base64,
                                 is_transcription,
+                                &worker_cancel,
+                                &tx_res,
                             ),
-                            Err(err) => OllamaResponse::Generated {
-                                model,
-                                reply: String::new(),
-                                is_transcription,
-                                error: Some(err),
-                            },
-                        };
-                        let _ = tx_res.send(res);
+                            Err(err) => {
+                                let _ = tx_res.send(OllamaResponse::Generated {
+                                    model,
+                                    reply: String::new(),
+                                    is_transcription,
+                                    error: Some(err),
+                                });
+                            }
+                        }
                     }
                 }
             }
         });
 
-        Self { tx_req, rx_res }
+        Self {
+            tx_req,
+            rx_res,
+            cancel_flag,
+        }
+    }
+
+    pub fn cancel_active(&self) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
     }
 
     pub fn check_models(&self, host: &str, allow_remote: bool) {
@@ -571,20 +725,24 @@ impl OllamaClient {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &self,
         host: &str,
         allow_remote: bool,
         model: &str,
         prompt: String,
+        history: Vec<ChatMessage>,
         image_base64: Option<String>,
         is_transcription: bool,
     ) {
+        self.cancel_flag.store(false, Ordering::Relaxed);
         let _ = self.tx_req.send(OllamaRequest::Generate {
             host: host.to_string(),
             allow_remote,
             model: model.to_string(),
             prompt,
+            history,
             image_base64,
             is_transcription,
         });
@@ -705,7 +863,7 @@ impl LlamaServerManager {
             .arg("16384")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         #[cfg(windows)]
         {
@@ -718,11 +876,40 @@ impl LlamaServerManager {
             .spawn()
             .map_err(|e| format!("Failed starting llama-server: {e}"))?;
 
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::with_capacity(20)));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        if let Ok(mut guard) = tail.lock() {
+                            if guard.len() >= 20 {
+                                guard.pop_front();
+                            }
+                            guard.push_back(trimmed.to_string());
+                        }
+                    }
+                }
+            });
+        }
+
         std::thread::sleep(Duration::from_millis(250));
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!(
-                "llama-server exited immediately with status {status}. Verify GPU/GGUF compatibility."
-            ));
+            let last_err = stderr_tail
+                .lock()
+                .ok()
+                .and_then(|g| g.back().cloned())
+                .unwrap_or_default();
+            return if last_err.is_empty() {
+                Err(format!(
+                    "llama-server exited immediately with status {status}. Verify GPU/GGUF compatibility."
+                ))
+            } else {
+                Err(format!(
+                    "llama-server exited ({status}): {last_err}"
+                ))
+            };
         }
 
         let model_label = model_gguf
@@ -885,5 +1072,28 @@ mod tests {
             pick_chat_model(&avail, ""),
             "Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf"
         );
+    }
+
+    #[test]
+    fn parses_sse_and_ndjson_streaming_chunks_and_history_body() {
+        let sse = r#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#;
+        assert_eq!(parse_sse_delta_line(sse), Some(Ok(Some("Hi".to_string()))));
+        assert_eq!(parse_sse_delta_line("data: [DONE]"), Some(Ok(None)));
+
+        let nd = r#"{"message":{"content":" there"},"done":false}"#;
+        assert_eq!(
+            parse_ollama_ndjson_line(nd),
+            Some(Ok((Some(" there".to_string()), false)))
+        );
+        let nd_done = r#"{"done":true}"#;
+        assert_eq!(parse_ollama_ndjson_line(nd_done), Some(Ok((None, true))));
+
+        let hist = vec![
+            ChatMessage { is_user: true, content: "Q1".into(), model: None, timestamp: 1 },
+            ChatMessage { is_user: false, content: "A1".into(), model: Some("m".into()), timestamp: 2 },
+        ];
+        let body = build_openai_chat_body_with_history("m", "Q2", &hist, None, true);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 3);
     }
 }
