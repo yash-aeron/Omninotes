@@ -1593,7 +1593,7 @@ pub fn show_editor_header(
                         }
                         let mut pen_only = palm_rejection;
                         if ui
-                            .checkbox(&mut pen_only, "Pen Tablet Only Inking")
+                            .checkbox(&mut pen_only, "Tablet Mode (Stylus-Only Inking)")
                             .on_hover_text("Only your pen tablet writes ink; mouse clicks select & move images without leaving dots")
                             .changed()
                         {

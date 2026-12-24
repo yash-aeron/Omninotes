@@ -55,7 +55,8 @@ use crate::ui::pages_panel::{
 };
 use crate::ui::sidebar::{show_notebook_sidebar, SidebarAction, SidebarState};
 use crate::ui::theme::{
-    apply_studio_theme, capsule_colors, install_editorial_fonts, ACCENT, DANGER, WARN,
+    accent_for, accent_soft_for, apply_studio_theme, capsule_colors, install_editorial_fonts,
+    ACCENT, DANGER, WARN,
 };
 use crate::ui::toolbar::{
     show_editor_header, show_floating_undo_redo_pill, ToolbarAction, ToolbarUiState,
@@ -2536,9 +2537,9 @@ impl OmninotesApp {
             ToolbarAction::TogglePalmRejection => {
                 self.workspace.settings.palm_rejection = !self.workspace.settings.palm_rejection;
                 let msg = if self.workspace.settings.palm_rejection {
-                    "Pen-only inking enabled (mouse selects images)"
+                    "Tablet mode enabled (stylus-only inking)"
                 } else {
-                    "Mouse & pen inking enabled"
+                    "Pen / Mouse mode enabled (mouse & stylus draw)"
                 };
                 self.mark_dirty();
                 self.set_toast(msg);
@@ -3922,18 +3923,76 @@ impl eframe::App for OmninotesApp {
                                 {
                                     self.read_only_mode = false;
                                 }
-                                if self.workspace.settings.palm_rejection
-                                    && ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Pen-Only").size(10.5).color(WARN),
-                                            )
-                                            .corner_radius(CornerRadius::same(8)),
-                                        )
-                                        .on_hover_text("Mouse inking is ignored — click to allow mouse")
-                                        .clicked()
+                                // Always-visible segmented Pen | Tablet input mode toggle
                                 {
-                                    self.handle_toolbar_action(ToolbarAction::TogglePalmRejection);
+                                    let is_tablet = self.workspace.settings.palm_rejection;
+                                    let active_fg = accent_for(ui_theme);
+                                    let active_bg = accent_soft_for(ui_theme);
+                                    let muted_fg = ui.visuals().weak_text_color();
+                                    let mut toggle_mode = false;
+                                    egui::Frame::new()
+                                        .fill(ui.visuals().window_fill)
+                                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::same(1))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 1.0;
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("Pen")
+                                                                .size(10.5)
+                                                                .color(if !is_tablet {
+                                                                    active_fg
+                                                                } else {
+                                                                    muted_fg
+                                                                }),
+                                                        )
+                                                        .fill(if !is_tablet {
+                                                            active_bg
+                                                        } else {
+                                                            Color32::TRANSPARENT
+                                                        })
+                                                        .corner_radius(CornerRadius::same(5)),
+                                                    )
+                                                    .on_hover_text("Pen / Mouse mode — mouse, trackpad, and stylus draw ink")
+                                                    .clicked()
+                                                    && is_tablet
+                                                {
+                                                    toggle_mode = true;
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("Tablet")
+                                                                .size(10.5)
+                                                                .color(if is_tablet {
+                                                                    active_fg
+                                                                } else {
+                                                                    muted_fg
+                                                                }),
+                                                        )
+                                                        .fill(if is_tablet {
+                                                            active_bg
+                                                        } else {
+                                                            Color32::TRANSPARENT
+                                                        })
+                                                        .corner_radius(CornerRadius::same(5)),
+                                                    )
+                                                    .on_hover_text("Tablet mode — only pen tablet / stylus writes ink; mouse selects & moves images")
+                                                    .clicked()
+                                                    && !is_tablet
+                                                {
+                                                    toggle_mode = true;
+                                                }
+                                            });
+                                        });
+                                    if toggle_mode {
+                                        self.handle_toolbar_action(
+                                            ToolbarAction::TogglePalmRejection,
+                                        );
+                                    }
                                 }
                                 if self.active_page().active_layer_locked()
                                     && ui
@@ -4403,7 +4462,7 @@ impl eframe::App for OmninotesApp {
             CommandEntry { id: "hide_all_tape", label: "Hide All Study Tape Strips", category: "Study", shortcut: "" },
             CommandEntry { id: "insert_image", label: "Insert Image from File...", category: "Insert", shortcut: "" },
             CommandEntry { id: "add_code_block", label: "Insert Code Block", category: "Insert", shortcut: "" },
-            CommandEntry { id: "toggle_pen_only", label: "Toggle Pen Tablet Only Inking (Ignore Mouse)", category: "Tools", shortcut: "" },
+            CommandEntry { id: "toggle_pen_only", label: "Switch Input Mode: Pen <-> Tablet Mode", category: "Tools", shortcut: "" },
             CommandEntry { id: "toggle_scribble_erase", label: "Toggle Scribble-to-Erase Gesture", category: "Tools", shortcut: "" },
             CommandEntry { id: "toggle_auto_save", label: "Toggle Auto-Save", category: "File", shortcut: "" },
             CommandEntry { id: "toggle_view_mode", label: "Toggle Classic / Infinite Canvas Mode", category: "View", shortcut: "" },
