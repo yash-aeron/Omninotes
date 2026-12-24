@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use uuid::Uuid;
 
-use crate::engine::ink::BBox;
-use crate::model::{now_ms, Page, Point, Stroke};
+use crate::engine::ink::{is_point_near_stroke, BBox};
+use crate::model::{now_ms, CodeBlock, ImageElement, Page, Point, StickerElement, Stroke, TextBlock};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LassoSelection {
@@ -38,6 +38,220 @@ impl LassoSelection {
             + self.image_ids.len()
             + self.sticker_ids.len()
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CanvasClipboard {
+    pub strokes: Vec<Stroke>,
+    pub text_blocks: Vec<TextBlock>,
+    pub code_blocks: Vec<CodeBlock>,
+    pub images: Vec<ImageElement>,
+    pub stickers: Vec<StickerElement>,
+    pub source_page_id: String,
+}
+
+impl CanvasClipboard {
+    pub fn total_count(&self) -> usize {
+        self.strokes.len()
+            + self.text_blocks.len()
+            + self.code_blocks.len()
+            + self.images.len()
+            + self.stickers.len()
+    }
+}
+
+pub fn snapshot_selection(page: &Page, sel: &LassoSelection) -> CanvasClipboard {
+    CanvasClipboard {
+        strokes: page
+            .strokes
+            .iter()
+            .filter(|s| sel.stroke_ids.contains(&s.id))
+            .cloned()
+            .collect(),
+        text_blocks: page
+            .text_blocks
+            .iter()
+            .filter(|t| sel.text_ids.contains(&t.id))
+            .cloned()
+            .collect(),
+        code_blocks: page
+            .code_blocks
+            .iter()
+            .filter(|c| sel.code_ids.contains(&c.id))
+            .cloned()
+            .collect(),
+        images: page
+            .images
+            .iter()
+            .filter(|i| sel.image_ids.contains(&i.id))
+            .cloned()
+            .collect(),
+        stickers: page
+            .stickers
+            .iter()
+            .filter(|s| sel.sticker_ids.contains(&s.id))
+            .cloned()
+            .collect(),
+        source_page_id: page.id.clone(),
+    }
+}
+
+pub fn paste_canvas_clipboard(
+    page: &mut Page,
+    clip: &CanvasClipboard,
+    same_page_offset: f32,
+) -> LassoSelection {
+    let (dx, dy) = if page.id == clip.source_page_id {
+        (same_page_offset, same_page_offset)
+    } else {
+        (0.0, 0.0)
+    };
+    let target_layer = page.active_layer_id.clone();
+    let ts = now_ms();
+    let mut new_sel = LassoSelection::default();
+
+    for s in &clip.strokes {
+        let mut copy = s.clone();
+        let new_id = Uuid::new_v4().to_string();
+        copy.id = new_id.clone();
+        copy.layer_id = target_layer.clone();
+        copy.created_at = ts;
+        for p in &mut copy.points {
+            p.x += dx;
+            p.y += dy;
+        }
+        page.strokes.push(copy);
+        new_sel.stroke_ids.push(new_id);
+    }
+    for tb in &clip.text_blocks {
+        let mut copy = tb.clone();
+        let new_id = Uuid::new_v4().to_string();
+        copy.id = new_id.clone();
+        copy.layer_id = target_layer.clone();
+        let max_x = (page.width - copy.width - 8.0).max(8.0);
+        let max_y = (page.height - copy.height - 8.0).max(8.0);
+        copy.x = (copy.x + dx).clamp(8.0, max_x);
+        copy.y = (copy.y + dy).clamp(8.0, max_y);
+        page.text_blocks.push(copy);
+        new_sel.text_ids.push(new_id);
+    }
+    for cb in &clip.code_blocks {
+        let mut copy = cb.clone();
+        let new_id = Uuid::new_v4().to_string();
+        copy.id = new_id.clone();
+        copy.layer_id = target_layer.clone();
+        let max_x = (page.width - copy.width - 8.0).max(8.0);
+        let max_y = (page.height - copy.height - 8.0).max(8.0);
+        copy.x = (copy.x + dx).clamp(8.0, max_x);
+        copy.y = (copy.y + dy).clamp(8.0, max_y);
+        page.code_blocks.push(copy);
+        new_sel.code_ids.push(new_id);
+    }
+    for img in &clip.images {
+        let mut copy = img.clone();
+        let new_id = Uuid::new_v4().to_string();
+        copy.id = new_id.clone();
+        copy.layer_id = target_layer.clone();
+        let max_x = (page.width - copy.width - 8.0).max(8.0);
+        let max_y = (page.height - copy.height - 8.0).max(8.0);
+        copy.x = (copy.x + dx).clamp(8.0, max_x);
+        copy.y = (copy.y + dy).clamp(8.0, max_y);
+        page.images.push(copy);
+        new_sel.image_ids.push(new_id);
+    }
+    for st in &clip.stickers {
+        let mut copy = st.clone();
+        let new_id = Uuid::new_v4().to_string();
+        copy.id = new_id.clone();
+        copy.layer_id = target_layer.clone();
+        let max_x = (page.width - copy.width - 8.0).max(8.0);
+        let max_y = (page.height - copy.height - 8.0).max(8.0);
+        copy.x = (copy.x + dx).clamp(8.0, max_x);
+        copy.y = (copy.y + dy).clamp(8.0, max_y);
+        page.stickers.push(copy);
+        new_sel.sticker_ids.push(new_id);
+    }
+
+    new_sel
+}
+
+pub fn select_image_at_point(page: &Page, x: f32, y: f32) -> Option<String> {
+    let editable_layers: HashSet<&str> = page
+        .layers
+        .iter()
+        .filter(|l| l.visible && !l.locked)
+        .map(|l| l.id.as_str())
+        .collect();
+    page.images
+        .iter()
+        .rev()
+        .find(|img| {
+            editable_layers.contains(img.layer_id.as_str())
+                && x >= img.x
+                && x <= img.x + img.width
+                && y >= img.y
+                && y <= img.y + img.height
+        })
+        .map(|img| img.id.clone())
+}
+
+pub fn select_element_at_point(page: &Page, x: f32, y: f32) -> LassoSelection {
+    let editable_layers: HashSet<&str> = page
+        .layers
+        .iter()
+        .filter(|l| l.visible && !l.locked)
+        .map(|l| l.id.as_str())
+        .collect();
+    let hit_rect = |rx: f32, ry: f32, rw: f32, rh: f32| -> bool {
+        x >= rx && x <= rx + rw && y >= ry && y <= ry + rh
+    };
+
+    let mut sel = LassoSelection::default();
+    if let Some(st) = page
+        .stickers
+        .iter()
+        .rev()
+        .find(|st| editable_layers.contains(st.layer_id.as_str()) && hit_rect(st.x, st.y, st.width, st.height))
+    {
+        sel.sticker_ids.push(st.id.clone());
+        return sel;
+    }
+    if let Some(cb) = page
+        .code_blocks
+        .iter()
+        .rev()
+        .find(|cb| editable_layers.contains(cb.layer_id.as_str()) && hit_rect(cb.x, cb.y, cb.width, cb.height))
+    {
+        sel.code_ids.push(cb.id.clone());
+        return sel;
+    }
+    if let Some(tb) = page
+        .text_blocks
+        .iter()
+        .rev()
+        .find(|tb| editable_layers.contains(tb.layer_id.as_str()) && hit_rect(tb.x, tb.y, tb.width, tb.height))
+    {
+        sel.text_ids.push(tb.id.clone());
+        return sel;
+    }
+    if let Some(img) = page
+        .images
+        .iter()
+        .rev()
+        .find(|img| editable_layers.contains(img.layer_id.as_str()) && hit_rect(img.x, img.y, img.width, img.height))
+    {
+        sel.image_ids.push(img.id.clone());
+        return sel;
+    }
+    if let Some(s) = page
+        .strokes
+        .iter()
+        .rev()
+        .find(|s| editable_layers.contains(s.layer_id.as_str()) && is_point_near_stroke(x, y, s, 10.0))
+    {
+        sel.stroke_ids.push(s.id.clone());
+    }
+    sel
 }
 
 pub fn is_point_in_polygon(px: f32, py: f32, polygon: &[Point]) -> bool {
@@ -634,5 +848,136 @@ mod tests {
         delete_selection(&mut page, &sel);
         assert_eq!(page.text_blocks.len(), 1);
         assert_eq!(page.images.len(), 1);
+    }
+
+    #[test]
+    fn select_element_at_point_hits_topmost_visible_unlocked() {
+        use crate::model::StickerKind;
+
+        let mut page = Page::new("Tap Select", PaperPattern::Blank, PaperTheme::White);
+        page.images.push(ImageElement {
+            id: "im-visible".into(),
+            layer_id: "layer-2".into(),
+            x: 100.0,
+            y: 100.0,
+            width: 200.0,
+            height: 150.0,
+            base64_data: String::new(),
+            name: "img.png".into(),
+        });
+        page.images.push(ImageElement {
+            id: "im-hidden".into(),
+            layer_id: "layer-1".into(),
+            x: 400.0,
+            y: 100.0,
+            width: 120.0,
+            height: 120.0,
+            base64_data: String::new(),
+            name: "hidden.png".into(),
+        });
+        page.layers[0].visible = false;
+
+        let hit_img = select_element_at_point(&page, 150.0, 150.0);
+        assert_eq!(hit_img.image_ids, vec!["im-visible"]);
+
+        assert!(select_element_at_point(&page, 450.0, 150.0).is_empty());
+
+        page.layers[1].locked = true;
+        assert!(select_element_at_point(&page, 150.0, 150.0).is_empty());
+        page.layers[1].locked = false;
+
+        page.stickers.push(StickerElement {
+            id: "st-top".into(),
+            layer_id: "layer-2".into(),
+            x: 120.0,
+            y: 120.0,
+            width: 80.0,
+            height: 80.0,
+            kind: StickerKind::StickyNoteYellow,
+            text: "top".into(),
+            checked: false,
+        });
+        let hit_sticker = select_element_at_point(&page, 150.0, 150.0);
+        assert_eq!(hit_sticker.sticker_ids, vec!["st-top"]);
+        assert!(hit_sticker.image_ids.is_empty());
+    }
+
+    #[test]
+    fn select_image_at_point_ignores_locked_and_hidden_layers() {
+        let mut page = Page::new("Image Hit", PaperPattern::Blank, PaperTheme::White);
+        page.images.push(ImageElement {
+            id: "im-back".into(),
+            layer_id: "layer-1".into(),
+            x: 50.0,
+            y: 50.0,
+            width: 200.0,
+            height: 200.0,
+            base64_data: String::new(),
+            name: "back.png".into(),
+        });
+        page.images.push(ImageElement {
+            id: "im-front".into(),
+            layer_id: "layer-2".into(),
+            x: 100.0,
+            y: 100.0,
+            width: 120.0,
+            height: 120.0,
+            base64_data: String::new(),
+            name: "front.png".into(),
+        });
+        assert_eq!(select_image_at_point(&page, 120.0, 120.0).as_deref(), Some("im-front"));
+        page.layers[1].locked = true;
+        assert_eq!(select_image_at_point(&page, 120.0, 120.0).as_deref(), Some("im-back"));
+        page.layers[0].visible = false;
+        assert_eq!(select_image_at_point(&page, 120.0, 120.0), None);
+    }
+
+    #[test]
+    fn canvas_clipboard_roundtrip_across_pages() {
+        let mut src = Page::new("Src", PaperPattern::Blank, PaperTheme::White);
+        src.strokes.push(Stroke::new(
+            "layer-1",
+            vec![Point::new(50.0, 60.0, 0.5, 0), Point::new(80.0, 90.0, 0.5, 1)],
+            StrokeStyle::default(),
+        ));
+        src.images.push(ImageElement {
+            id: "im-src".into(),
+            layer_id: "layer-1".into(),
+            x: 700.0,
+            y: 1000.0,
+            width: 120.0,
+            height: 160.0,
+            base64_data: "abc".into(),
+            name: "clip.png".into(),
+        });
+
+        let sel = LassoSelection {
+            stroke_ids: vec![src.strokes[0].id.clone()],
+            image_ids: vec!["im-src".into()],
+            ..Default::default()
+        };
+        let clip = snapshot_selection(&src, &sel);
+        assert_eq!(clip.total_count(), 2);
+
+        // Same-page paste offsets and clamps image within page bounds
+        let same_sel = paste_canvas_clipboard(&mut src, &clip, 24.0);
+        assert_eq!(same_sel.total_count(), 2);
+        assert_ne!(same_sel.image_ids[0], "im-src");
+        assert_eq!(src.images[1].layer_id, src.active_layer_id);
+        assert!((src.strokes[1].points[0].x - 74.0).abs() < 0.01);
+        assert!(src.images[1].x <= src.width - src.images[1].width - 8.0 + 0.01);
+        assert!(src.images[1].y <= src.height - src.images[1].height - 8.0 + 0.01);
+
+        // Cross-page paste keeps original coords (clamped to smaller target page) and remaps layer
+        let mut dst = Page::new("Dst", PaperPattern::Blank, PaperTheme::White);
+        dst.width = 600.0;
+        dst.height = 800.0;
+        dst.active_layer_id = "layer-1".into();
+        let dst_sel = paste_canvas_clipboard(&mut dst, &clip, 24.0);
+        assert_eq!(dst_sel.total_count(), 2);
+        assert_eq!(dst.strokes[0].layer_id, "layer-1");
+        assert!((dst.strokes[0].points[0].x - 50.0).abs() < 0.01);
+        assert!((dst.images[0].x - (600.0 - 120.0 - 8.0)).abs() < 0.01);
+        assert!((dst.images[0].y - (800.0 - 160.0 - 8.0)).abs() < 0.01);
     }
 }

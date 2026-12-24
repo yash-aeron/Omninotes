@@ -1,15 +1,18 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use eframe::egui::{self, Color32, CornerRadius, Key, Margin, Pos2, Rect, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Event, Key, Margin, Pos2, Rect, RichText, Stroke, Vec2};
+use image::ImageEncoder;
 use uuid::Uuid;
 
 use crate::engine::export::{
     export_notebook_to_pdf, export_page_to_markdown, export_page_to_png, export_page_to_svg,
 };
-use crate::engine::lasso::delete_selection;
+use crate::engine::lasso::{
+    delete_selection, paste_canvas_clipboard, snapshot_selection, CanvasClipboard,
+};
 use crate::engine::mcp::{
     built_in_tools, create_server_config, execute_builtin_tool, load_mcp_servers,
     save_mcp_servers, BuiltInOutcome, McpAsyncResult, McpAsyncWorker, McpToolInfo,
@@ -134,6 +137,9 @@ pub struct OmninotesApp {
     pdf_import_status: Option<(usize, usize, String)>,
 
     last_applied_theme: Option<UiTheme>,
+    canvas_clipboard: Option<CanvasClipboard>,
+    canvas_clipboard_seq: u32,
+    paste_tracker: PasteChordTracker,
     dirty: bool,
     last_mutation: Instant,
     last_saved_at: Option<Instant>,
@@ -204,6 +210,9 @@ impl OmninotesApp {
             pdf_import_status: None,
 
             last_applied_theme: None,
+            canvas_clipboard: None,
+            canvas_clipboard_seq: 0,
+            paste_tracker: PasteChordTracker::default(),
             dirty: false,
             last_mutation: Instant::now(),
             last_saved_at: None,
@@ -574,6 +583,374 @@ impl OmninotesApp {
         switched
     }
 
+    fn ensure_can_edit_active_layer(&mut self) -> bool {
+        if self.read_only_mode {
+            self.set_toast("Read-only mode is active");
+            return false;
+        }
+        if self.active_page().active_layer_locked() {
+            self.set_toast("Active layer is locked");
+            return false;
+        }
+        true
+    }
+
+    fn handle_clipboard_events(&mut self, ctx: &egui::Context, wants_kb: bool, ctrl: bool) {
+        if self.any_modal_open() {
+            return;
+        }
+        let (focused, has_copy, has_cut, pasted_text, v_pressed_event, v_released_event) =
+            ctx.input(|i| {
+                let mut copy = false;
+                let mut cut = false;
+                let mut paste: Option<String> = None;
+                let mut v_press = false;
+                let mut v_rel = false;
+                for ev in &i.events {
+                    match ev {
+                        Event::Copy => copy = true,
+                        Event::Cut => cut = true,
+                        Event::Paste(text) => paste = Some(text.clone()),
+                        Event::Key {
+                            key: Key::V,
+                            pressed: true,
+                            ..
+                        } => v_press = true,
+                        Event::Key {
+                            key: Key::V,
+                            pressed: false,
+                            ..
+                        } => v_rel = true,
+                        _ => {}
+                    }
+                }
+                (i.focused, copy, cut, paste, v_press, v_rel)
+            });
+
+        if !wants_kb && !self.canvas_state.selection.is_empty() {
+            if has_copy {
+                self.copy_selection(false);
+            } else if has_cut {
+                self.copy_selection(true);
+            }
+        }
+
+        // Always poll once per frame while in Editor so Windows drains GetAsyncKeyState bit 0.
+        let (vk_down, vk_since_last) = poll_vk_v_state();
+        let should_paste = self.paste_tracker.update(
+            Instant::now(),
+            focused,
+            ctrl,
+            v_pressed_event,
+            v_released_event,
+            pasted_text.is_some(),
+            vk_down,
+            vk_since_last,
+        );
+
+        if should_paste {
+            if !wants_kb {
+                self.paste_from_clipboard(pasted_text, true);
+            } else if pasted_text.is_none() {
+                // Allow screenshot/image paste even if focus was left in a TextBlock or title field.
+                self.paste_from_clipboard(None, false);
+            }
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        if self.screen != AppScreen::Editor || self.any_modal_open() {
+            return;
+        }
+        let (has_hovered, dropped) = ctx.input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw.dropped_files.clone(),
+            )
+        });
+
+        if has_hovered {
+            egui::Area::new(egui::Id::new("drop_files_overlay"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    let (bg, _border) = capsule_colors(self.workspace.settings.ui_theme);
+                    egui::Frame::new()
+                        .fill(bg)
+                        .stroke(Stroke::new(1.5_f32, ACCENT))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::symmetric(24, 14))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Drop image or PDF onto page")
+                                    .size(15.0)
+                                    .strong(),
+                            );
+                        });
+                });
+        }
+
+        for file in dropped {
+            let name = if !file.name.is_empty() {
+                file.name.clone()
+            } else if let Some(ref p) = file.path {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("dropped_image.png")
+                    .to_string()
+            } else {
+                "dropped_image.png".to_string()
+            };
+
+            if let Some(bytes) = file.bytes {
+                self.insert_image_bytes_onto_page(
+                    bytes.to_vec(),
+                    &name,
+                    "Dropped image onto page",
+                );
+            } else if let Some(path) = file.path {
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                {
+                    self.start_pdf_import_from_path(path, true);
+                } else if is_supported_image_path(&path) {
+                    self.insert_image_from_path(&path, "Dropped image onto page");
+                }
+            }
+        }
+    }
+
+    fn copy_selection(&mut self, cut: bool) {
+        if self.canvas_state.selection.is_empty() {
+            return;
+        }
+        if cut && !self.ensure_can_edit_active_layer() {
+            return;
+        }
+        let clip = snapshot_selection(self.active_page(), &self.canvas_state.selection);
+
+        // Best-effort sync to OS clipboard for single image or pure text/code selections.
+        if let Ok(mut cb) = open_os_clipboard() {
+            if clip.images.len() == 1 && clip.total_count() == 1 {
+                if let Ok(raw) =
+                    base64::engine::general_purpose::STANDARD.decode(&clip.images[0].base64_data)
+                {
+                    if let Ok(img) = image::load_from_memory(&raw) {
+                        let rgba = img.to_rgba8();
+                        let data = arboard::ImageData {
+                            width: rgba.width() as usize,
+                            height: rgba.height() as usize,
+                            bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+                        };
+                        let _ = cb.set_image(data);
+                    }
+                }
+            } else if clip.strokes.is_empty() && clip.images.is_empty() && clip.stickers.is_empty()
+            {
+                let mut parts: Vec<&str> = Vec::new();
+                for tb in &clip.text_blocks {
+                    if !tb.text.trim().is_empty() {
+                        parts.push(tb.text.as_str());
+                    }
+                }
+                for cb_el in &clip.code_blocks {
+                    if !cb_el.code.trim().is_empty() {
+                        parts.push(cb_el.code.as_str());
+                    }
+                }
+                if !parts.is_empty() {
+                    let _ = cb.set_text(parts.join("\n\n"));
+                }
+            }
+        }
+
+        self.canvas_clipboard = Some(clip);
+        self.canvas_clipboard_seq = current_os_clipboard_seq();
+
+        if cut {
+            let sel = std::mem::take(&mut self.canvas_state.selection);
+            let before = PageContentState::capture(self.active_page());
+            let page = self.active_page_mut();
+            delete_selection(page, &sel);
+            page.touch();
+            let pid = page.id.clone();
+            self.history.push(&pid, before);
+            self.canvas_state.invalidate_stroke_cache();
+            self.active_nb_mut().updated_at = now_ms();
+            self.mark_dirty();
+            self.set_toast("Cut selection");
+        } else {
+            self.set_toast("Copied selection");
+        }
+    }
+
+    fn paste_from_clipboard(&mut self, event_text: Option<String>, allow_text_block: bool) {
+        if !self.ensure_can_edit_active_layer() {
+            return;
+        }
+
+        #[cfg(windows)]
+        let use_internal = self.canvas_clipboard.is_some()
+            && current_os_clipboard_seq() == self.canvas_clipboard_seq;
+        #[cfg(not(windows))]
+        let use_internal = false;
+
+        if use_internal {
+            if let Some(clip) = self.canvas_clipboard.clone() {
+                let before = PageContentState::capture(self.active_page());
+                let page = self.active_page_mut();
+                let new_sel = paste_canvas_clipboard(page, &clip, 24.0);
+                page.touch();
+                let pid = page.id.clone();
+                self.history.push(&pid, before);
+                self.canvas_state.last_page_id = pid;
+                self.canvas_state.selection = new_sel;
+                self.canvas_state.invalidate_stroke_cache();
+                self.active_nb_mut().updated_at = now_ms();
+                self.mark_dirty();
+                self.set_toast("Pasted selection");
+                return;
+            }
+        }
+
+        let mut os_clip = open_os_clipboard().ok();
+
+        // 1. OS clipboard image bitmap (Snipping Tool, PrintScreen, browser "Copy image")
+        if let Some(ref mut cb) = os_clip {
+            let mut img_res = cb.get_image();
+            for _ in 0..3 {
+                if matches!(img_res, Err(arboard::Error::ClipboardOccupied)) {
+                    std::thread::sleep(Duration::from_millis(15));
+                    img_res = cb.get_image();
+                } else {
+                    break;
+                }
+            }
+            if let Ok(img_data) = img_res {
+                match encode_rgba_clipboard_to_png(img_data.width, img_data.height, &img_data.bytes)
+                {
+                    Ok(png_bytes) => {
+                        self.insert_image_bytes_onto_page(
+                            png_bytes,
+                            "clipboard_screenshot.png",
+                            "Pasted image from clipboard",
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        self.set_toast(format!("Clipboard image error: {e}"));
+                        return;
+                    }
+                }
+            }
+
+            // 2. Copied image or PDF files from OS file manager (Windows Explorer CF_HDROP)
+            if let Ok(paths) = cb.get().file_list() {
+                let mut handled = false;
+                for path in paths {
+                    if path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                    {
+                        self.start_pdf_import_from_path(path, true);
+                        handled = true;
+                    } else if is_supported_image_path(&path) {
+                        handled |=
+                            self.insert_image_from_path(&path, "Pasted image file from clipboard");
+                    }
+                }
+                if handled {
+                    return;
+                }
+            }
+        }
+
+        // Non-Windows fallback: paste internal lasso clipboard when OS clipboard holds no image/files
+        #[cfg(not(windows))]
+        if event_text.is_none() {
+            if let Some(clip) = self.canvas_clipboard.clone() {
+                let before = PageContentState::capture(self.active_page());
+                let page = self.active_page_mut();
+                let new_sel = paste_canvas_clipboard(page, &clip, 24.0);
+                page.touch();
+                let pid = page.id.clone();
+                self.history.push(&pid, before);
+                self.canvas_state.selection = new_sel;
+                self.canvas_state.invalidate_stroke_cache();
+                self.active_nb_mut().updated_at = now_ms();
+                self.mark_dirty();
+                self.set_toast("Pasted selection");
+                return;
+            }
+        }
+
+        // 3. Plain text -> TextBlock
+        if allow_text_block {
+            let text = event_text.or_else(|| os_clip.as_mut().and_then(|cb| cb.get_text().ok()));
+            if let Some(t) = text {
+                if self.paste_text_onto_page(t) {
+                    return;
+                }
+            }
+            self.set_toast("Clipboard has no image or text to paste");
+        }
+    }
+
+    fn paste_text_onto_page(&mut self, text: String) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        if !self.ensure_can_edit_active_layer() {
+            return false;
+        }
+        let line_count = text.lines().count().max(1) as f32;
+        let width = 340.0_f32;
+        let height = (line_count * 22.0 + 28.0).clamp(60.0, 360.0);
+        let view_mode = self.workspace.settings.view_mode;
+        let before = PageContentState::capture(self.active_page());
+        let page_size = {
+            let p = self.active_page();
+            Vec2::new(p.width, p.height)
+        };
+        let vp_center = self
+            .canvas_state
+            .viewport_center_on_page(page_size, view_mode);
+        let page = self.active_page_mut();
+        let existing_pos: Vec<(f32, f32)> =
+            page.text_blocks.iter().map(|t| (t.x, t.y)).collect();
+        let (x, y) = place_rect_in_viewport(
+            page.width,
+            page.height,
+            width,
+            height,
+            vp_center,
+            &existing_pos,
+        );
+        let pal = page.theme.palette();
+        let layer_id = page.active_layer_id.clone();
+        page.text_blocks.push(TextBlock {
+            id: Uuid::new_v4().to_string(),
+            layer_id,
+            x,
+            y,
+            width,
+            height,
+            text,
+            font_size: 14.5,
+            color: pal.default_ink,
+        });
+        page.touch();
+        let pid = page.id.clone();
+        self.history.push(&pid, before);
+        self.active_nb_mut().updated_at = now_ms();
+        self.mark_dirty();
+        self.set_toast("Pasted text onto page");
+        true
+    }
+
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.cmd_palette.is_open {
@@ -630,6 +1007,8 @@ impl OmninotesApp {
         if self.screen != AppScreen::Editor {
             return;
         }
+
+        self.handle_clipboard_events(ctx, wants_kb, ctrl);
 
         if ctx.input(|i| i.key_pressed(Key::F11)) {
             self.is_focus_mode = !self.is_focus_mode;
@@ -752,6 +1131,7 @@ impl OmninotesApp {
                 if (ctx.input(|i| i.key_pressed(Key::Delete))
                     || ctx.input(|i| i.key_pressed(Key::Backspace)))
                     && !self.canvas_state.selection.is_empty()
+                    && self.ensure_can_edit_active_layer()
                 {
                     let sel = std::mem::take(&mut self.canvas_state.selection);
                     let before = PageContentState::capture(self.active_page());
@@ -760,6 +1140,8 @@ impl OmninotesApp {
                     page.touch();
                     let pid = page.id.clone();
                     self.history.push(&pid, before);
+                    self.canvas_state.invalidate_stroke_cache();
+                    self.active_nb_mut().updated_at = now_ms();
                     self.mark_dirty();
                 }
             }
@@ -854,6 +1236,25 @@ impl OmninotesApp {
         self.add_page_modal.is_open = true;
     }
 
+    fn start_pdf_import_from_path(&mut self, path: PathBuf, into_current_notebook: bool) {
+        if self.pdf_import_status.is_some() {
+            self.set_toast("PDF import already in progress");
+            return;
+        }
+        let fallback = if into_current_notebook {
+            "document.pdf"
+        } else {
+            "book.pdf"
+        };
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(fallback)
+            .to_string();
+        self.pdf_import_status = Some((0, 0, name));
+        self.pdf_worker.start_import(path, into_current_notebook);
+    }
+
     fn import_pdf_into_current_notebook(&mut self) {
         if self.pdf_import_status.is_some() {
             self.set_toast("PDF import already in progress");
@@ -863,13 +1264,7 @@ impl OmninotesApp {
             .add_filter("PDF Document", &["pdf"])
             .pick_file()
         {
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("document.pdf")
-                .to_string();
-            self.pdf_import_status = Some((0, 0, name));
-            self.pdf_worker.start_import(path, true);
+            self.start_pdf_import_from_path(path, true);
         }
     }
 
@@ -882,13 +1277,7 @@ impl OmninotesApp {
             .add_filter("PDF Document", &["pdf"])
             .pick_file()
         {
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("book.pdf")
-                .to_string();
-            self.pdf_import_status = Some((0, 0, name));
-            self.pdf_worker.start_import(path, false);
+            self.start_pdf_import_from_path(path, false);
         }
     }
 
@@ -943,57 +1332,117 @@ impl OmninotesApp {
         }
     }
 
-    fn insert_image_onto_page(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-            .pick_file()
-        {
-            if let Ok(meta) = std::fs::metadata(&path) {
-                if meta.len() > MAX_IMAGE_BYTES as u64 {
-                    self.set_toast("Image exceeds 15 MB safety limit");
-                    return;
-                }
+    fn insert_image_from_path(&mut self, path: &Path, toast_msg: &str) -> bool {
+        if !self.ensure_can_edit_active_layer() {
+            return false;
+        }
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > MAX_IMAGE_BYTES as u64 {
+                self.set_toast("Image exceeds 15 MB safety limit");
+                return false;
             }
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let Ok(img) = image::load_from_memory(&bytes) else {
-                        self.set_toast("Unsupported or corrupted image file");
-                        return;
-                    };
-                    let (w, h) = (img.width() as f32, img.height() as f32);
-                    let scale = (360.0 / w.max(1.0)).min(1.0);
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    let name = sanitize_filename(
-                        path.file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("image"),
-                    );
-
-                    let before = PageContentState::capture(self.active_page());
-                    let page = self.active_page_mut();
-                    let layer_id = page.active_layer_id.clone();
-                    page.images.push(ImageElement {
-                        id: Uuid::new_v4().to_string(),
-                        layer_id,
-                        x: 80.0,
-                        y: 120.0,
-                        width: (w * scale).max(60.0),
-                        height: (h * scale).max(60.0),
-                        base64_data: b64,
-                        name,
-                    });
-                    page.touch();
-                    let pid = page.id.clone();
-                    self.history.push(&pid, before);
-                    self.mark_dirty();
-                    self.set_toast("Inserted image onto page");
-                }
-                Err(err) => self.set_toast(format!("Image read error: {err}")),
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image");
+                self.insert_image_bytes_onto_page(bytes, name, toast_msg)
+            }
+            Err(err) => {
+                self.set_toast(format!("Image read error: {err}"));
+                false
             }
         }
     }
 
+    fn insert_image_bytes_onto_page(
+        &mut self,
+        bytes: Vec<u8>,
+        raw_name: &str,
+        toast_msg: &str,
+    ) -> bool {
+        if !self.ensure_can_edit_active_layer() {
+            return false;
+        }
+        if bytes.len() > MAX_IMAGE_BYTES {
+            self.set_toast("Image exceeds 15 MB safety limit");
+            return false;
+        }
+        let Ok(img) = image::load_from_memory(&bytes) else {
+            self.set_toast("Unsupported or corrupted image data");
+            return false;
+        };
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let name = sanitize_filename(raw_name);
+        let img_id = Uuid::new_v4().to_string();
+
+        let view_mode = self.workspace.settings.view_mode;
+        let page_size = {
+            let p = self.active_page();
+            Vec2::new(p.width, p.height)
+        };
+        let vp_center = self
+            .canvas_state
+            .viewport_center_on_page(page_size, view_mode);
+        let before = PageContentState::capture(self.active_page());
+        let page = self.active_page_mut();
+        let max_w = (page.width - 64.0).clamp(160.0, 520.0);
+        let max_h = (page.height - 80.0).clamp(160.0, 520.0);
+        let scale = (max_w / w.max(1.0)).min(max_h / h.max(1.0)).min(1.0);
+        let disp_w = (w * scale).max(48.0);
+        let disp_h = (h * scale).max(48.0);
+        let existing_pos: Vec<(f32, f32)> = page.images.iter().map(|i| (i.x, i.y)).collect();
+        let (x, y) = place_rect_in_viewport(
+            page.width,
+            page.height,
+            disp_w,
+            disp_h,
+            vp_center,
+            &existing_pos,
+        );
+        let layer_id = page.active_layer_id.clone();
+        page.images.push(ImageElement {
+            id: img_id.clone(),
+            layer_id,
+            x,
+            y,
+            width: disp_w,
+            height: disp_h,
+            base64_data: b64,
+            name,
+        });
+        page.touch();
+        let pid = page.id.clone();
+        self.history.push(&pid, before);
+        // Always select newly inserted/pasted images immediately so drag/resize handles are ready in any tool mode.
+        self.canvas_state.last_page_id = pid;
+        self.canvas_state.selection.clear();
+        self.canvas_state.selection.image_ids.push(img_id);
+        self.active_nb_mut().updated_at = now_ms();
+        self.mark_dirty();
+        self.set_toast(toast_msg);
+        true
+    }
+
+    fn insert_image_onto_page(&mut self) {
+        if !self.ensure_can_edit_active_layer() {
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
+            .pick_file()
+        {
+            self.insert_image_from_path(&path, "Inserted image onto page");
+        }
+    }
+
     fn add_sticker_to_page(&mut self, kind: StickerKind) {
+        if !self.ensure_can_edit_active_layer() {
+            return;
+        }
         let before = PageContentState::capture(self.active_page());
         let page = self.active_page_mut();
         let (w, h) = kind.default_size();
@@ -1026,6 +1475,9 @@ impl OmninotesApp {
     }
 
     fn add_code_block_to_page(&mut self) {
+        if !self.ensure_can_edit_active_layer() {
+            return;
+        }
         let before = PageContentState::capture(self.active_page());
         let page = self.active_page_mut();
         let offset = (page.code_blocks.len() as f32 % 4.0) * 28.0;
@@ -1053,6 +1505,9 @@ impl OmninotesApp {
     }
 
     fn stamp_custom_element(&mut self, element_id: &str) {
+        if !self.ensure_can_edit_active_layer() {
+            return;
+        }
         let Some(el) = self
             .workspace
             .custom_elements
@@ -1320,6 +1775,7 @@ impl OmninotesApp {
                 self.canvas_state.zoom_window_open = !self.canvas_state.zoom_window_open;
             }
             "toggle_read_only" => self.read_only_mode = !self.read_only_mode,
+            "toggle_pen_only" => self.handle_toolbar_action(ToolbarAction::TogglePalmRejection),
             "toggle_layers" => self.show_layers = !self.show_layers,
             "toggle_timelapse" => self.handle_toolbar_action(ToolbarAction::ToggleTimeLapse),
             "toggle_history" => {
@@ -1340,8 +1796,12 @@ impl OmninotesApp {
             "export_png" => self.export_png_dialog(),
             "export_md" => self.export_markdown_dialog(),
             "import_pdf" => self.import_pdf_into_current_notebook(),
+            "paste_clipboard" => self.paste_from_clipboard(None, true),
             "reset_zoom" => self.canvas_state.reset_view(),
             "clear_page" => {
+                if !self.ensure_can_edit_active_layer() {
+                    return;
+                }
                 let before = PageContentState::capture(self.active_page());
                 let page = self.active_page_mut();
                 page.strokes.clear();
@@ -1353,6 +1813,8 @@ impl OmninotesApp {
                 page.touch();
                 let pid = page.id.clone();
                 self.history.push(&pid, before);
+                self.canvas_state.selection.clear();
+                self.canvas_state.clear_image_textures();
                 self.canvas_state.invalidate_stroke_cache();
                 self.mark_dirty();
                 self.set_toast("Cleared active page");
@@ -1409,6 +1871,9 @@ impl OmninotesApp {
                 self.canvas_state.laser_trail_mode = !self.canvas_state.laser_trail_mode;
             }
             ToolbarAction::ToggleTapeAll(reveal) => {
+                if !self.ensure_can_edit_active_layer() {
+                    return;
+                }
                 let before = PageContentState::capture(self.active_page());
                 let page = self.active_page_mut();
                 for t in &mut page.tape_strips {
@@ -1441,6 +1906,16 @@ impl OmninotesApp {
                 self.workspace.settings.stroke_eraser_mode =
                     !self.workspace.settings.stroke_eraser_mode;
                 self.mark_dirty();
+            }
+            ToolbarAction::TogglePalmRejection => {
+                self.workspace.settings.palm_rejection = !self.workspace.settings.palm_rejection;
+                let msg = if self.workspace.settings.palm_rejection {
+                    "Pen-only inking enabled (mouse selects images)"
+                } else {
+                    "Mouse & pen inking enabled"
+                };
+                self.mark_dirty();
+                self.set_toast(msg);
             }
             ToolbarAction::ToggleReadOnly => {
                 self.read_only_mode = !self.read_only_mode;
@@ -1531,6 +2006,7 @@ impl OmninotesApp {
                 self.is_focus_mode = !self.is_focus_mode;
             }
             ToolbarAction::AddCodeBlock => self.add_code_block_to_page(),
+            ToolbarAction::PasteClipboard => self.paste_from_clipboard(None, true),
         }
     }
 
@@ -1682,6 +2158,7 @@ impl eframe::App for OmninotesApp {
 
         self.poll_background_workers(ctx);
         self.handle_global_shortcuts(ctx);
+        self.handle_dropped_files(ctx);
 
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         self.pages_drawer_spring.set_target(
@@ -1853,6 +2330,8 @@ impl eframe::App for OmninotesApp {
                                     self.unlocked_notebook_ids.clear();
                                     self.history = PageHistory::default();
                                     self.canvas_state.pan = Vec2::ZERO;
+                                    self.canvas_state.selection.clear();
+                                    self.canvas_state.clear_image_textures();
                                     self.canvas_state.invalidate_stroke_cache();
                                     self.mark_dirty();
                                     self.set_toast("Workspace restored safely from backup");
@@ -1900,6 +2379,7 @@ impl eframe::App for OmninotesApp {
                         self.workspace.settings.auto_snap_shapes,
                         self.workspace.settings.scribble_to_erase,
                         self.workspace.settings.stroke_eraser_mode,
+                        self.workspace.settings.palm_rejection,
                         self.workspace.settings.auto_save,
                         self.dirty,
                         self.last_save_error.is_some(),
@@ -2434,6 +2914,9 @@ impl eframe::App for OmninotesApp {
                                 self.trigger_ai_request(None, Some(prompt));
                             }
                             AiPanelAction::StampTextToCanvas(text) => {
+                                if !self.ensure_can_edit_active_layer() {
+                                    return;
+                                }
                                 let before = PageContentState::capture(self.active_page());
                                 let page = self.active_page_mut();
                                 let pal = page.theme.palette();
@@ -2675,6 +3158,7 @@ impl eframe::App for OmninotesApp {
                 let scribble_erase = self.workspace.settings.scribble_to_erase;
                 let auto_snap = self.workspace.settings.auto_snap_shapes;
                 let stroke_eraser = self.workspace.settings.stroke_eraser_mode;
+                let pen_only_ink = self.workspace.settings.palm_rejection;
                 let read_only = self.read_only_mode;
 
                 egui::CentralPanel::default()
@@ -2706,6 +3190,7 @@ impl eframe::App for OmninotesApp {
                                 auto_snap,
                                 scribble_erase,
                                 stroke_eraser,
+                                pen_only_ink,
                                 read_only,
                                 modal_open,
                                 tl_progress,
@@ -2724,6 +3209,15 @@ impl eframe::App for OmninotesApp {
                                 self.active_nb_mut().updated_at = now_ms();
                                 self.mark_dirty();
                                 self.set_toast(msg);
+                            }
+                            CanvasEvent::CopySelection => {
+                                self.copy_selection(false);
+                            }
+                            CanvasEvent::CutSelection => {
+                                self.copy_selection(true);
+                            }
+                            CanvasEvent::PasteClipboard => {
+                                self.paste_from_clipboard(None, true);
                             }
                             CanvasEvent::SaveCustomElement(strokes) => {
                                 let name = format!(
@@ -2954,6 +3448,7 @@ impl eframe::App for OmninotesApp {
             CommandEntry { id: "toggle_flashcards", label: "Open Study Flashcards Deck", category: "Study", shortcut: "" },
             CommandEntry { id: "toggle_ruler", label: "Toggle Precision Straightedge Ruler", category: "Tools", shortcut: "" },
             CommandEntry { id: "toggle_zoom_box", label: "Toggle Precision Zoom Writing Box", category: "Tools", shortcut: "Ctrl+Shift+M" },
+            CommandEntry { id: "toggle_pen_only", label: "Toggle Pen Tablet Only Inking (Ignore Mouse)", category: "Tools", shortcut: "" },
             CommandEntry { id: "toggle_read_only", label: "Toggle Read-Only Annotation Lock", category: "View", shortcut: "" },
             CommandEntry { id: "toggle_ai", label: "Toggle Local AI Assistant", category: "AI", shortcut: "" },
             CommandEntry { id: "toggle_mcp", label: "Open Model Context Protocol Hub", category: "Tools", shortcut: "" },
@@ -2965,6 +3460,7 @@ impl eframe::App for OmninotesApp {
             CommandEntry { id: "export_png", label: "Export Current Page as PNG", category: "Export", shortcut: "" },
             CommandEntry { id: "export_md", label: "Export Current Page as Markdown", category: "Export", shortcut: "" },
             CommandEntry { id: "import_pdf", label: "Import PDF Document Pages", category: "Import", shortcut: "" },
+            CommandEntry { id: "paste_clipboard", label: "Paste from Clipboard (Image / Text)", category: "Edit", shortcut: "Ctrl+V" },
             CommandEntry { id: "toggle_focus", label: "Toggle Distraction-Free Focus Mode", category: "View", shortcut: "F11" },
             CommandEntry { id: "toggle_theme", label: "Toggle Light / Dark UI Theme", category: "View", shortcut: "" },
             CommandEntry { id: "reset_zoom", label: "Reset Canvas Zoom & Pan", category: "View", shortcut: "Ctrl+0" },
@@ -3035,12 +3531,247 @@ impl eframe::App for OmninotesApp {
                 self.toast = None;
             }
         }
+
+        // Fix Windows split-screen stuck resize cursor (`<->`) after crossing back from another app.
+        let inner = ctx.screen_rect().shrink(10.0);
+        let in_interior = ctx
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| inner.contains(p));
+        if in_interior && ctx.output(|o| o.cursor_icon) == egui::CursorIcon::Default {
+            fix_stuck_windows_resize_cursor();
+        }
     }
 
     fn on_exit(&mut self) {
         self.llama_server.stop();
         let _ = save_workspace(&self.workspace);
     }
+}
+
+fn encode_rgba_clipboard_to_png(
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("Empty clipboard image".to_string());
+    }
+    if width > 16384 || height > 16384 {
+        return Err("Clipboard image dimensions exceed safety limit".to_string());
+    }
+    let expected = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Clipboard image size overflow".to_string())?;
+    if rgba.len() != expected {
+        return Err("Clipboard image buffer length mismatch".to_string());
+    }
+
+    // Some Windows GDI/PrintScreen DIB captures leave the alpha byte at 0 for every pixel.
+    let all_alpha_zero = rgba.chunks_exact(4).all(|px| px[3] == 0);
+    let has_rgb = rgba
+        .chunks_exact(4)
+        .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+    let fixed;
+    let pixels = if all_alpha_zero && has_rgb {
+        fixed = rgba
+            .chunks_exact(4)
+            .flat_map(|px| [px[0], px[1], px[2], 255])
+            .collect::<Vec<u8>>();
+        fixed.as_slice()
+    } else {
+        rgba
+    };
+
+    let mut buf = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut buf)
+        .write_image(
+            pixels,
+            width as u32,
+            height as u32,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    Ok(buf)
+}
+
+fn place_rect_in_viewport(
+    page_w: f32,
+    page_h: f32,
+    rect_w: f32,
+    rect_h: f32,
+    viewport_center: Option<Pos2>,
+    existing_positions: &[(f32, f32)],
+) -> (f32, f32) {
+    let max_x = (page_w - rect_w - 16.0).max(16.0);
+    let max_y = (page_h - rect_h - 16.0).max(16.0);
+    let (mut x, mut y) = match viewport_center {
+        Some(c) => (c.x - rect_w * 0.5, c.y - rect_h * 0.5),
+        None => (60.0, 90.0),
+    };
+    x = x.clamp(16.0, max_x);
+    y = y.clamp(16.0, max_y);
+    for _ in 0..6 {
+        let overlaps = existing_positions
+            .iter()
+            .any(|&(ex, ey)| (ex - x).abs() < 12.0 && (ey - y).abs() < 12.0);
+        if !overlaps {
+            break;
+        }
+        x = (x + 24.0).clamp(16.0, max_x);
+        y = (y + 24.0).clamp(16.0, max_y);
+    }
+    (x, y)
+}
+
+#[cfg(windows)]
+fn fix_stuck_windows_resize_cursor() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursor, LoadCursorW, SetCursor, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+        IDC_SIZEWE,
+    };
+    unsafe {
+        let cur = GetCursor();
+        let is_resize = [IDC_SIZEWE, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZENESW]
+            .into_iter()
+            .any(|id| LoadCursorW(None, id).is_ok_and(|hc| hc == cur));
+        if is_resize {
+            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(arrow);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn fix_stuck_windows_resize_cursor() {}
+
+#[cfg(test)]
+fn staggered_image_position(
+    page_w: f32,
+    page_h: f32,
+    img_w: f32,
+    img_h: f32,
+    existing_count: usize,
+) -> (f32, f32) {
+    let offset = (existing_count % 6) as f32 * 24.0;
+    let x = (60.0 + offset).clamp(16.0, (page_w - img_w - 16.0).max(16.0));
+    let y = (90.0 + offset).clamp(16.0, (page_h - img_h - 16.0).max(16.0));
+    (x, y)
+}
+
+fn is_supported_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp"
+            )
+        })
+}
+
+fn open_os_clipboard() -> Result<arboard::Clipboard, arboard::Error> {
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match arboard::Clipboard::new() {
+            Ok(cb) => return Ok(cb),
+            Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
+                std::thread::sleep(Duration::from_millis(15));
+                last_err = Some(arboard::Error::ClipboardOccupied);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or(arboard::Error::ClipboardOccupied))
+}
+
+#[cfg(windows)]
+fn current_os_clipboard_seq() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(windows))]
+fn current_os_clipboard_seq() -> u32 {
+    0
+}
+
+#[derive(Default)]
+struct PasteChordTracker {
+    ctrl_v_down: bool,
+    paste_handled_for_chord: bool,
+    v_press_seen_by_egui: bool,
+    prev_focused: bool,
+    prev_ctrl: bool,
+    last_ctrl_seen: Option<Instant>,
+}
+
+impl PasteChordTracker {
+    #[allow(clippy::too_many_arguments)]
+    fn update(
+        &mut self,
+        now: Instant,
+        focused: bool,
+        ctrl: bool,
+        v_pressed_event: bool,
+        v_released_event: bool,
+        has_paste_event: bool,
+        vk_v_down_now: bool,
+        vk_v_pressed_since_last: bool,
+    ) -> bool {
+        if v_pressed_event {
+            self.v_press_seen_by_egui = true;
+        }
+        if ctrl {
+            self.last_ctrl_seen = Some(now);
+        }
+        let recent_ctrl = ctrl
+            || self
+                .last_ctrl_seen
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(400));
+
+        // Windows key-down fast path (handles both held V and ultra-fast taps between VSync frames).
+        let vk_down_now = focused && ctrl && vk_v_down_now;
+        let trusted_since_last =
+            focused && ctrl && self.prev_focused && self.prev_ctrl && vk_v_pressed_since_last;
+        let win_down_edge = (!self.ctrl_v_down && vk_down_now) || trusted_since_last;
+        self.ctrl_v_down = vk_down_now;
+
+        // Cross-platform guaranteed fallback: egui-winit emits Key::V pressed=true for normal 'v',
+        // but swallows pressed=true on Ctrl+V while still emitting pressed=false on key-up.
+        let orphaned_v_release =
+            focused && v_released_event && !self.v_press_seen_by_egui && recent_ctrl;
+
+        let trigger = has_paste_event || win_down_edge || orphaned_v_release;
+        let should_paste = trigger && !self.paste_handled_for_chord;
+        if should_paste {
+            self.paste_handled_for_chord = true;
+        }
+
+        if v_released_event {
+            self.v_press_seen_by_egui = false;
+            self.paste_handled_for_chord = false;
+        } else if !vk_down_now && !ctrl {
+            self.paste_handled_for_chord = false;
+        }
+
+        self.prev_focused = focused;
+        self.prev_ctrl = ctrl;
+        should_paste
+    }
+}
+
+#[cfg(windows)]
+fn poll_vk_v_state() -> (bool, bool) {
+    unsafe {
+        let s = windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x56) as u16;
+        ((s & 0x8000) != 0, (s & 0x0001) != 0)
+    }
+}
+
+#[cfg(not(windows))]
+fn poll_vk_v_state() -> (bool, bool) {
+    (false, false)
 }
 
 fn apply_tool_selection(
@@ -3126,5 +3857,120 @@ mod tests {
         assert_eq!(last_ink_pen, PenType::Highlighter);
         apply_tool_selection(&mut style, &mut last_ink_pen, &mut tool_sizes, PenType::Eraser);
         assert_eq!(last_ink_pen, PenType::Highlighter);
+    }
+
+    #[test]
+    fn clipboard_rgba_png_encoding_and_zero_alpha_fixup() {
+        // Normal RGBA round-trip preserves alpha
+        let rgba = vec![
+            10, 20, 30, 200, //
+            40, 50, 60, 100, //
+        ];
+        let png = encode_rgba_clipboard_to_png(2, 1, &rgba).expect("encode normal rgba");
+        let decoded = image::load_from_memory(&png).expect("decode normal png").to_rgba8();
+        assert_eq!(decoded.as_raw(), &rgba);
+
+        // Windows DIB all-zero alpha with non-zero RGB is promoted to opaque
+        let zero_alpha_rgb = vec![
+            255, 10, 20, 0, //
+            0, 128, 255, 0, //
+        ];
+        let png_fixed =
+            encode_rgba_clipboard_to_png(2, 1, &zero_alpha_rgb).expect("encode zero-alpha rgb");
+        let decoded_fixed = image::load_from_memory(&png_fixed)
+            .expect("decode fixed png")
+            .to_rgba8();
+        assert_eq!(decoded_fixed.get_pixel(0, 0).0, [255, 10, 20, 255]);
+        assert_eq!(decoded_fixed.get_pixel(1, 0).0, [0, 128, 255, 255]);
+
+        // Rejects empty and mismatched buffers
+        assert!(encode_rgba_clipboard_to_png(0, 1, &[]).is_err());
+        assert!(encode_rgba_clipboard_to_png(2, 2, &rgba).is_err());
+    }
+
+    #[test]
+    fn staggered_image_position_stays_within_page_bounds() {
+        let p0 = staggered_image_position(820.0, 1160.0, 300.0, 200.0, 0);
+        let p1 = staggered_image_position(820.0, 1160.0, 300.0, 200.0, 1);
+        let p6 = staggered_image_position(820.0, 1160.0, 300.0, 200.0, 6);
+        assert_eq!(p0, (60.0, 90.0));
+        assert_eq!(p1, (84.0, 114.0));
+        assert_eq!(p6, p0);
+
+        // Oversized image clamps cleanly to margin
+        let clamped = staggered_image_position(400.0, 300.0, 380.0, 290.0, 5);
+        assert_eq!(clamped, (16.0, 16.0));
+    }
+
+    #[test]
+    fn paste_chord_tracker_handles_slow_fast_ctrl_lift_and_normal_v() {
+        let t0 = Instant::now();
+
+        // 1. Slow Ctrl+V: fires once on down, not again on up.
+        let mut tr = PasteChordTracker::default();
+        assert!(tr.update(t0, true, true, false, false, false, true, true));
+        assert!(!tr.update(t0 + Duration::from_millis(50), true, true, false, false, false, true, false));
+        assert!(!tr.update(t0 + Duration::from_millis(90), true, true, false, true, false, false, false));
+
+        // 2. Ultra-fast Ctrl+V tap missed by VSync: caught on orphaned Key::V release.
+        let mut tr = PasteChordTracker::default();
+        assert!(!tr.update(t0, true, true, false, false, false, false, false));
+        assert!(tr.update(t0 + Duration::from_millis(12), true, true, false, true, false, false, false));
+
+        // 3. Ctrl lifted slightly before V release still fires once.
+        let mut tr = PasteChordTracker::default();
+        assert!(!tr.update(t0, true, true, false, false, false, false, false));
+        assert!(tr.update(t0 + Duration::from_millis(60), true, false, false, true, false, false, false));
+
+        // 4. Normal 'v' typing immediately after Ctrl never triggers paste.
+        let mut tr = PasteChordTracker::default();
+        assert!(!tr.update(t0, true, true, false, false, false, false, false));
+        assert!(!tr.update(t0 + Duration::from_millis(50), true, false, true, false, false, true, true));
+        assert!(!tr.update(t0 + Duration::from_millis(80), true, false, false, true, false, false, false));
+
+        // 5. Alt-tabbing back with stale bit-0 on first Ctrl frame does not fire falsely.
+        let mut tr = PasteChordTracker::default();
+        assert!(!tr.update(t0, false, false, false, false, false, false, false));
+        assert!(!tr.update(t0 + Duration::from_millis(16), true, true, false, false, false, false, true));
+
+        // 6. Text paste with both Event::Paste and VK_V down on same frame fires once.
+        let mut tr = PasteChordTracker::default();
+        assert!(tr.update(t0, true, true, false, false, true, true, true));
+        assert!(!tr.update(t0 + Duration::from_millis(20), true, true, false, true, false, false, false));
+    }
+
+    #[test]
+    fn place_rect_in_viewport_centers_at_scroll_and_nudges_overlaps() {
+        let pos = place_rect_in_viewport(
+            820.0,
+            1160.0,
+            300.0,
+            200.0,
+            Some(Pos2::new(410.0, 820.0)),
+            &[],
+        );
+        assert_eq!(pos, (260.0, 720.0));
+
+        // Nudges when another image already sits at the same viewport position
+        let nudged = place_rect_in_viewport(
+            820.0,
+            1160.0,
+            300.0,
+            200.0,
+            Some(Pos2::new(410.0, 820.0)),
+            &[(260.0, 720.0), (284.0, 744.0)],
+        );
+        assert_eq!(nudged, (308.0, 768.0));
+
+        // Clamps safely to page bounds when viewport center is near bottom edge
+        let clamped = place_rect_in_viewport(
+            820.0,
+            1160.0,
+            300.0,
+            200.0,
+            Some(Pos2::new(900.0, 1150.0)),
+            &[],
+        );
+        assert_eq!(clamped, (504.0, 944.0));
     }
 }

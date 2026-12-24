@@ -23,6 +23,7 @@ ureq = { version = "2.12", default-features = false, features = ["json", "tls"] 
 lopdf = "0.48"
 sha2 = "0.10"
 url = "2"
+arboard = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
@@ -31,6 +32,9 @@ windows = { version = "0.58", features = [
     "Storage",
     "Storage_Streams",
     "Win32_System_WinRT",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_DataExchange",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

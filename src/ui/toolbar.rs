@@ -83,11 +83,13 @@ pub enum ToolbarAction {
     StampCustomElement(String),
     DeleteCustomElement(String),
     InsertImage,
+    PasteClipboard,
     ImportPdf,
     ClearPage,
     ToggleAutoSnap,
     ToggleScribbleErase,
     ToggleStrokeEraser,
+    TogglePalmRejection,
     ToggleReadOnly,
     ToggleRuler,
     ToggleZoomWindow,
@@ -466,6 +468,7 @@ pub fn show_editor_header(
     auto_snap_shapes: bool,
     scribble_to_erase: bool,
     stroke_eraser_mode: bool,
+    palm_rejection: bool,
     auto_save_enabled: bool,
     dirty: bool,
     has_save_error: bool,
@@ -1242,6 +1245,18 @@ pub fn show_editor_header(
                         ui.set_width(pop_w - 20.0);
                         if tool_menu_row(
                             ui,
+                            ToolIcon::Image,
+                            "Paste from Clipboard (Ctrl+V)",
+                            false,
+                            ui_theme,
+                        )
+                        .clicked()
+                        {
+                            action = ToolbarAction::PasteClipboard;
+                            state.show_tools_popover = false;
+                        }
+                        if tool_menu_row(
+                            ui,
                             ToolIcon::Code,
                             "Insert Code Block",
                             false,
@@ -1558,6 +1573,14 @@ pub fn show_editor_header(
                             .changed()
                         {
                             action = ToolbarAction::ToggleScribbleErase;
+                        }
+                        let mut pen_only = palm_rejection;
+                        if ui
+                            .checkbox(&mut pen_only, "Pen Tablet Only Inking")
+                            .on_hover_text("Only your pen tablet writes ink; mouse clicks select & move images without leaving dots")
+                            .changed()
+                        {
+                            action = ToolbarAction::TogglePalmRejection;
                         }
                     });
             });
