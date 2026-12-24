@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Key, Margin, RichText, Stroke, Vec2};
 
 use crate::model::{now_ms, Flashcard, Notebook};
 use crate::ui::theme::{ACCENT, DANGER, SUCCESS, WARN};
@@ -16,12 +16,34 @@ pub struct FlashcardsModalState {
     /// Card IDs already rated in the current study session so practice-all
     /// advances instead of repeatedly showing the first card.
     pub practiced_card_ids: HashSet<String>,
+    pub editing_card_id: Option<String>,
+    pub edit_front: String,
+    pub edit_back: String,
 }
 
 impl FlashcardsModalState {
     pub fn reset_practice_session(&mut self) {
         self.practiced_card_ids.clear();
         self.flipped = false;
+    }
+}
+
+fn next_good_days(box_num: u8) -> i64 {
+    match (box_num + 1).min(5) {
+        1 => 1,
+        2 => 1,
+        3 => 3,
+        4 => 7,
+        _ => 14,
+    }
+}
+
+fn next_easy_days(box_num: u8) -> i64 {
+    match (box_num + 2).min(5) {
+        1..=2 => 2,
+        3 => 5,
+        4 => 10,
+        _ => 21,
     }
 }
 
@@ -166,6 +188,37 @@ pub fn show_flashcards_modal(
                 ui.add_space(8.0);
 
                 if let Some(&card_idx) = due_indices.first() {
+                    let wants_kb = ctx.wants_keyboard_input();
+                    let done_count = state.practiced_card_ids.len();
+                    let session_total = done_count + due_indices.len();
+                    let card_box = notebook.flashcards[card_idx].leitner_box;
+                    let card_id = notebook.flashcards[card_idx].id.clone();
+
+                    if !wants_kb {
+                        if !state.flipped
+                            && ctx.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter))
+                        {
+                            state.flipped = true;
+                        } else if state.flipped {
+                            if ctx.input(|i| i.key_pressed(Key::Num1)) {
+                                notebook.flashcards[card_idx].rate_again(now);
+                                state.practiced_card_ids.insert(card_id.clone());
+                                state.flipped = false;
+                                mutated = true;
+                            } else if ctx.input(|i| i.key_pressed(Key::Num2)) {
+                                notebook.flashcards[card_idx].rate_good(now);
+                                state.practiced_card_ids.insert(card_id.clone());
+                                state.flipped = false;
+                                mutated = true;
+                            } else if ctx.input(|i| i.key_pressed(Key::Num3)) {
+                                notebook.flashcards[card_idx].rate_easy(now);
+                                state.practiced_card_ids.insert(card_id.clone());
+                                state.flipped = false;
+                                mutated = true;
+                            }
+                        }
+                    }
+
                     let card = &notebook.flashcards[card_idx];
                     egui::Frame::new()
                         .fill(ui.visuals().faint_bg_color)
@@ -178,8 +231,11 @@ pub fn show_flashcards_modal(
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "Leitner Box {} / 5  •  Reviews: {}",
-                                        card.leitner_box, card.review_count
+                                        "Card {} / {}  •  Leitner Box {} / 5  •  Reviews: {}",
+                                        done_count + 1,
+                                        session_total,
+                                        card.leitner_box,
+                                        card.review_count
                                     ))
                                     .size(11.0)
                                     .weak(),
@@ -205,52 +261,62 @@ pub fn show_flashcards_modal(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Show Answer").color(Color32::WHITE),
+                                        RichText::new("Show Answer [Space]").color(Color32::WHITE),
                                     )
                                     .fill(ACCENT)
-                                    .min_size(Vec2::new(140.0, 32.0)),
+                                    .min_size(Vec2::new(160.0, 32.0)),
                                 )
                                 .clicked()
                             {
                                 state.flipped = true;
                             }
                         } else {
+                            let good_days = next_good_days(card_box);
+                            let easy_days = next_easy_days(card_box);
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("Again (1m)").color(Color32::WHITE))
-                                        .fill(DANGER),
+                                    egui::Button::new(
+                                        RichText::new("Again (1m) [1]").color(Color32::WHITE),
+                                    )
+                                    .fill(DANGER),
                                 )
                                 .clicked()
                             {
-                                let card_id = notebook.flashcards[card_idx].id.clone();
+                                let cid = notebook.flashcards[card_idx].id.clone();
                                 notebook.flashcards[card_idx].rate_again(now);
-                                state.practiced_card_ids.insert(card_id);
+                                state.practiced_card_ids.insert(cid);
                                 state.flipped = false;
                                 mutated = true;
                             }
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("Good").color(Color32::WHITE))
-                                        .fill(WARN),
+                                    egui::Button::new(
+                                        RichText::new(format!("Good ({good_days}d) [2]"))
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(WARN),
                                 )
                                 .clicked()
                             {
-                                let card_id = notebook.flashcards[card_idx].id.clone();
+                                let cid = notebook.flashcards[card_idx].id.clone();
                                 notebook.flashcards[card_idx].rate_good(now);
-                                state.practiced_card_ids.insert(card_id);
+                                state.practiced_card_ids.insert(cid);
                                 state.flipped = false;
                                 mutated = true;
                             }
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("Easy").color(Color32::WHITE))
-                                        .fill(SUCCESS),
+                                    egui::Button::new(
+                                        RichText::new(format!("Easy ({easy_days}d) [3]"))
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(SUCCESS),
                                 )
                                 .clicked()
                             {
-                                let card_id = notebook.flashcards[card_idx].id.clone();
+                                let cid = notebook.flashcards[card_idx].id.clone();
                                 notebook.flashcards[card_idx].rate_easy(now);
-                                state.practiced_card_ids.insert(card_id);
+                                state.practiced_card_ids.insert(cid);
                                 state.flipped = false;
                                 mutated = true;
                             }
@@ -274,18 +340,20 @@ pub fn show_flashcards_modal(
                         .hint_text("Front (Question / Prompt)")
                         .desired_width(f32::INFINITY),
                 );
-                ui.add(
+                let back_resp = ui.add(
                     egui::TextEdit::singleline(&mut state.new_back)
-                        .hint_text("Back (Answer / Definition)")
+                        .hint_text("Back (Answer / Definition — press Enter to add)")
                         .desired_width(f32::INFINITY),
                 );
+                let enter_add = back_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 ui.horizontal(|ui| {
-                    if ui
+                    let clicked_add = ui
                         .add(
                             egui::Button::new(RichText::new("+ Add Card").color(Color32::WHITE))
                                 .fill(ACCENT),
                         )
-                        .clicked()
+                        .clicked();
+                    if (clicked_add || enter_add)
                         && !state.new_front.trim().is_empty()
                         && !state.new_back.trim().is_empty()
                     {
@@ -307,32 +375,88 @@ pub fn show_flashcards_modal(
                 ui.separator();
 
                 let mut delete_idx: Option<usize> = None;
+                let mut save_edit: Option<(usize, String, String)> = None;
                 egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                     for (i, card) in notebook.flashcards.iter().enumerate() {
+                        let is_editing =
+                            state.editing_card_id.as_deref() == Some(card.id.as_str());
                         egui::Frame::new()
                             .fill(ui.visuals().faint_bg_color)
                             .corner_radius(CornerRadius::same(7))
                             .inner_margin(Margin::same(8))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("Box {} | Q: {}", card.leitner_box, card.front))
-                                            .strong()
-                                            .size(12.0),
+                                if is_editing {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.edit_front)
+                                            .desired_width(f32::INFINITY),
                                     );
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button(RichText::new("x").color(DANGER)).clicked() {
-                                            delete_idx = Some(i);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.edit_back)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Save").clicked()
+                                            && !state.edit_front.trim().is_empty()
+                                            && !state.edit_back.trim().is_empty()
+                                        {
+                                            save_edit = Some((
+                                                i,
+                                                state.edit_front.trim().to_string(),
+                                                state.edit_back.trim().to_string(),
+                                            ));
+                                        }
+                                        if ui.small_button("Cancel").clicked() {
+                                            state.editing_card_id = None;
                                         }
                                     });
-                                });
-                                ui.label(RichText::new(format!("A: {}", card.back)).size(11.5).weak());
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Box {} | Q: {}",
+                                                card.leitner_box, card.front
+                                            ))
+                                            .strong()
+                                            .size(12.0),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(RichText::new("x").color(DANGER))
+                                                    .clicked()
+                                                {
+                                                    delete_idx = Some(i);
+                                                }
+                                                if ui.small_button("Edit").clicked() {
+                                                    state.editing_card_id = Some(card.id.clone());
+                                                    state.edit_front = card.front.clone();
+                                                    state.edit_back = card.back.clone();
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(format!("A: {}", card.back))
+                                            .size(11.5)
+                                            .weak(),
+                                    );
+                                }
                             });
                         ui.add_space(4.0);
                     }
                 });
+                if let Some((idx, front, back)) = save_edit {
+                    notebook.flashcards[idx].front = front;
+                    notebook.flashcards[idx].back = back;
+                    state.editing_card_id = None;
+                    mutated = true;
+                }
                 if let Some(idx) = delete_idx {
-                    notebook.flashcards.remove(idx);
+                    let removed_id = notebook.flashcards.remove(idx).id;
+                    if state.editing_card_id.as_deref() == Some(removed_id.as_str()) {
+                        state.editing_card_id = None;
+                    }
                     mutated = true;
                 }
             }

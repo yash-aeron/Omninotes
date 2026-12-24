@@ -1,7 +1,7 @@
 use eframe::egui::{self, Color32, CornerRadius, Key, Margin, RichText, Stroke, Vec2};
 
 use crate::engine::mcp::{McpExecutionRecord, McpServerConfig, McpToolInfo};
-use crate::model::{format_ts_full, Page, PaperPattern, PaperTheme};
+use crate::model::{format_ts_full, page_match_snippet, Notebook, Page, PaperPattern, PaperTheme};
 use crate::ui::templates::paint_paper_template;
 use crate::ui::theme::{ACCENT, DANGER, SUCCESS};
 
@@ -12,11 +12,27 @@ pub struct CommandEntry {
     pub shortcut: &'static str,
 }
 
+/// Multi-token case-insensitive matching across label, category, and shortcut.
+pub fn command_matches(entry: &CommandEntry, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let hay = format!(
+        "{} {} {}",
+        entry.label.to_lowercase(),
+        entry.category.to_lowercase(),
+        entry.shortcut.to_lowercase()
+    );
+    q.split_whitespace().all(|tok| hay.contains(tok))
+}
+
 #[derive(Default)]
 pub struct CommandPaletteState {
     pub is_open: bool,
     pub query: String,
     pub selected_idx: usize,
+    pub scroll_to_selected: bool,
 }
 
 pub fn show_command_palette(
@@ -28,14 +44,9 @@ pub fn show_command_palette(
         return None;
     }
 
-    let q = state.query.trim().to_lowercase();
     let filtered: Vec<&CommandEntry> = commands
         .iter()
-        .filter(|c| {
-            q.is_empty()
-                || c.label.to_lowercase().contains(&q)
-                || c.category.to_lowercase().contains(&q)
-        })
+        .filter(|c| command_matches(c, &state.query))
         .collect();
 
     if state.selected_idx >= filtered.len() {
@@ -50,6 +61,7 @@ pub fn show_command_palette(
     }
     if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !filtered.is_empty() {
         state.selected_idx = (state.selected_idx + 1) % filtered.len();
+        state.scroll_to_selected = true;
     }
     if ctx.input(|i| i.key_pressed(Key::ArrowUp)) && !filtered.is_empty() {
         state.selected_idx = if state.selected_idx == 0 {
@@ -57,6 +69,7 @@ pub fn show_command_palette(
         } else {
             state.selected_idx - 1
         };
+        state.scroll_to_selected = true;
     }
     if ctx.input(|i| i.key_pressed(Key::Enter)) {
         if let Some(cmd) = filtered.get(state.selected_idx) {
@@ -73,38 +86,45 @@ pub fn show_command_palette(
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 90.0))
-        .fixed_size(Vec2::new(500.0, 360.0))
+        .fixed_size(Vec2::new(520.0, 380.0))
         .show(ctx, |ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut state.query)
-                    .hint_text("Type a command (e.g., Export PDF, Cornell, AI, Lasso)...")
+                    .hint_text("Type a command (e.g., exp pdf, cornell, ai, tape)...")
                     .desired_width(f32::INFINITY),
             );
             if resp.changed() {
                 state.selected_idx = 0;
+                state.scroll_to_selected = true;
             }
             resp.request_focus();
             ui.separator();
 
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            let scroll_target = state.scroll_to_selected;
+            state.scroll_to_selected = false;
+
+            egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
                 for (i, cmd) in filtered.iter().enumerate() {
                     let selected = i == state.selected_idx;
                     let fill = if selected {
-                        ACCENT.linear_multiply(0.25)
+                        ACCENT.linear_multiply(0.24)
                     } else {
                         Color32::TRANSPARENT
                     };
-                    egui::Frame::new()
+                    let row = egui::Frame::new()
                         .fill(fill)
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(cmd.category).size(11.0).weak());
-                                if ui.selectable_label(selected, cmd.label).clicked() {
-                                    triggered = Some(cmd.id);
-                                    state.is_open = false;
-                                }
+                                ui.label(
+                                    RichText::new(cmd.label)
+                                        .strong()
+                                        .size(12.5)
+                                        .color(ui.visuals().text_color()),
+                                );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if !cmd.shortcut.is_empty() {
                                         ui.label(RichText::new(cmd.shortcut).size(11.0).weak());
@@ -112,6 +132,25 @@ pub fn show_command_palette(
                                 });
                             });
                         });
+                    let click_resp = ui.interact(
+                        row.response.rect,
+                        egui::Id::new(("cmd_row", cmd.id)),
+                        egui::Sense::click(),
+                    );
+                    if click_resp.hovered() {
+                        state.selected_idx = i;
+                    }
+                    if selected && scroll_target {
+                        row.response.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if click_resp.clicked() {
+                        triggered = Some(cmd.id);
+                        state.is_open = false;
+                    }
+                }
+                if filtered.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("No matching commands.").weak());
                 }
             });
         });
@@ -120,6 +159,251 @@ pub fn show_command_palette(
     }
 
     triggered
+}
+
+#[derive(Default)]
+pub struct InEditorSearchState {
+    pub is_open: bool,
+    pub query: String,
+    pub selected_idx: usize,
+    pub scroll_to_selected: bool,
+}
+
+/// Floating `Ctrl+F` in-notebook search across titles, tags, text, code, stickers, notes, and PDF text.
+pub fn show_in_editor_search(
+    ctx: &egui::Context,
+    notebook: &Notebook,
+    state: &mut InEditorSearchState,
+) -> Option<(String, usize)> {
+    if !state.is_open {
+        return None;
+    }
+
+    let q = state.query.trim().to_lowercase();
+    let mut hits: Vec<(String, String, usize, &str, String)> = Vec::new();
+    if !q.is_empty() {
+        for sec in &notebook.sections {
+            for (p_idx, page) in sec.pages.iter().enumerate() {
+                if let Some((badge, snip)) = page_match_snippet(page, &q) {
+                    hits.push((sec.id.clone(), sec.title.clone(), p_idx, badge, snip));
+                    if hits.len() >= 100 {
+                        break;
+                    }
+                }
+            }
+            if hits.len() >= 100 {
+                break;
+            }
+        }
+    }
+
+    if state.selected_idx >= hits.len() {
+        state.selected_idx = hits.len().saturating_sub(1);
+    }
+
+    let mut jump: Option<(String, usize)> = None;
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        state.is_open = false;
+        return None;
+    }
+    if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !hits.is_empty() {
+        state.selected_idx = (state.selected_idx + 1) % hits.len();
+        state.scroll_to_selected = true;
+    }
+    if ctx.input(|i| i.key_pressed(Key::ArrowUp)) && !hits.is_empty() {
+        state.selected_idx = if state.selected_idx == 0 {
+            hits.len() - 1
+        } else {
+            state.selected_idx - 1
+        };
+        state.scroll_to_selected = true;
+    }
+    if ctx.input(|i| i.key_pressed(Key::Enter)) {
+        if let Some((sec_id, _, p_idx, _, _)) = hits.get(state.selected_idx) {
+            jump = Some((sec_id.clone(), *p_idx));
+            state.is_open = false;
+            return jump;
+        }
+    }
+
+    let mut open = state.is_open;
+    egui::Window::new(format!("Find in {}", notebook.title))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 90.0))
+        .fixed_size(Vec2::new(560.0, 380.0))
+        .show(ctx, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.query)
+                    .hint_text("Search page titles, #tags, text, code, stickers, or PDF text...")
+                    .desired_width(f32::INFINITY),
+            );
+            if resp.changed() {
+                state.selected_idx = 0;
+                state.scroll_to_selected = true;
+            }
+            resp.request_focus();
+            ui.horizontal(|ui| {
+                let msg = if q.is_empty() {
+                    "Type to search this notebook".to_string()
+                } else if hits.len() >= 100 {
+                    "Showing first 100 matches".to_string()
+                } else {
+                    format!("{} match{}", hits.len(), if hits.len() == 1 { "" } else { "es" })
+                };
+                ui.label(RichText::new(msg).size(11.0).weak());
+            });
+            ui.separator();
+
+            let scroll_target = state.scroll_to_selected;
+            state.scroll_to_selected = false;
+
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                for (i, (sec_id, sec_title, p_idx, badge, snip)) in hits.iter().enumerate() {
+                    let selected = i == state.selected_idx;
+                    let fill = if selected {
+                        ACCENT.linear_multiply(0.22)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let row = egui::Frame::new()
+                        .fill(fill)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("[{badge}]"))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(ACCENT),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{sec_title} · Page {}", p_idx + 1))
+                                        .size(12.0)
+                                        .strong(),
+                                );
+                            });
+                            ui.label(RichText::new(snip).size(11.5).weak());
+                        });
+                    let click_resp = ui.interact(
+                        row.response.rect,
+                        egui::Id::new(("search_hit", i, *p_idx)),
+                        egui::Sense::click(),
+                    );
+                    if click_resp.hovered() {
+                        state.selected_idx = i;
+                    }
+                    if selected && scroll_target {
+                        row.response.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if click_resp.clicked() {
+                        jump = Some((sec_id.clone(), *p_idx));
+                        state.is_open = false;
+                    }
+                }
+                if !q.is_empty() && hits.is_empty() {
+                    ui.add_space(16.0);
+                    ui.label(RichText::new("No matching pages found.").weak());
+                }
+            });
+        });
+    if !open {
+        state.is_open = false;
+    }
+    jump
+}
+
+pub fn show_shortcuts_modal(ctx: &egui::Context, is_open: &mut bool) {
+    if !*is_open {
+        return;
+    }
+    let mut open = true;
+    egui::Window::new("Keyboard Shortcuts")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(680.0)
+        .show(ctx, |ui| {
+            let draw_group = |ui: &mut egui::Ui, title: &str, items: &[(&str, &str)]| {
+                ui.label(RichText::new(title).strong().size(12.5).color(ACCENT));
+                ui.add_space(3.0);
+                egui::Grid::new(("sc_grid", title))
+                    .num_columns(2)
+                    .spacing(Vec2::new(14.0, 5.0))
+                    .show(ui, |ui| {
+                        for (k, desc) in items {
+                            ui.label(RichText::new(*k).monospace().size(11.5).strong());
+                            ui.label(RichText::new(*desc).size(11.5));
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(12.0);
+            };
+
+            ui.spacing_mut().item_spacing.x = 28.0;
+            ui.columns(2, |cols| {
+                draw_group(
+                    &mut cols[0],
+                    "Tools & Ink",
+                    &[
+                        ("1 – 5", "Ballpoint / Fountain / Callig. / Brush / Highlighter"),
+                        ("6 or E", "Toggle Eraser <-> last pen"),
+                        ("7", "Toggle Lasso <-> last pen"),
+                        ("8", "Shape tool (hold Shift to constrain)"),
+                        ("P / H / T / L", "Pen / Hand / Study Tape / Laser"),
+                        ("R", "Toggle Straightedge Ruler"),
+                        ("[ / ]", "Decrease / increase tool size"),
+                        ("Ctrl+Shift+M", "Precision Zoom Box"),
+                    ],
+                );
+                draw_group(
+                    &mut cols[0],
+                    "Selection & Editing",
+                    &[
+                        ("Ctrl+Z / Ctrl+Y", "Undo / Redo"),
+                        ("Ctrl+C / X / V", "Copy / Cut / Paste (images, text, ink)"),
+                        ("Ctrl+D", "Duplicate selection (or page)"),
+                        ("Ctrl+A", "Select all on unlocked layers"),
+                        ("Delete / Backspace", "Delete selected items"),
+                        ("Esc", "Exit text edit / clear selection / close modal"),
+                    ],
+                );
+                draw_group(
+                    &mut cols[1],
+                    "Navigation & Zoom",
+                    &[
+                        ("Ctrl+F", "Find in current notebook"),
+                        ("Ctrl+K", "Command Palette"),
+                        ("Ctrl+P / Ctrl+B", "Pages drawer / Sidebar"),
+                        ("PgUp / PgDn", "Previous / next page"),
+                        ("Alt+Left / Right", "Previous / next page"),
+                        ("Ctrl+Home / End", "First / last page"),
+                        ("Arrows (+Shift)", "Pan canvas / flip page at edge"),
+                        ("Ctrl + + / - / 0", "Zoom in / out / reset"),
+                    ],
+                );
+                draw_group(
+                    &mut cols[1],
+                    "Workspace & Study",
+                    &[
+                        ("Ctrl+S", "Save workspace now"),
+                        ("Ctrl+Shift+N", "Add new page with template"),
+                        ("Ctrl+W / Ctrl+Shift+T", "Close tab / reopen closed tab"),
+                        ("Ctrl+Tab", "Cycle open notebook tabs"),
+                        ("F11", "Focus Mode"),
+                        ("? or F1", "Toggle this shortcuts guide"),
+                        ("Flashcards", "Space flip · 1 Again · 2 Good · 3 Easy"),
+                    ],
+                );
+            });
+        });
+    if !open {
+        *is_open = false;
+    }
 }
 
 pub struct AddPageModalState {
@@ -237,13 +521,16 @@ pub fn show_add_page_modal(ctx: &egui::Context, state: &mut AddPageModalState) -
             });
 
             ui.add_space(10.0);
+            let enter_create = !ctx.memory(|m| m.any_popup_open())
+                && ctx.input(|i| i.key_pressed(Key::Enter));
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Add Page").color(Color32::WHITE))
-                            .fill(ACCENT),
-                    )
-                    .clicked()
+                if enter_create
+                    || ui
+                        .add(
+                            egui::Button::new(RichText::new("Add Page").color(Color32::WHITE))
+                                .fill(ACCENT),
+                        )
+                        .clicked()
                 {
                     let title = if state.title.trim().is_empty() {
                         format!("{} Note", state.pattern.label())
@@ -283,13 +570,25 @@ pub fn show_layers_window(ctx: &egui::Context, page: &mut Page, is_open: &mut bo
     egui::Window::new("Canvas Layers")
         .open(&mut open)
         .collapsible(false)
-        .default_width(290.0)
+        .default_width(340.0)
         .show(ctx, |ui| {
             let mut remove_idx: Option<usize> = None;
+            let mut swap_pair: Option<(usize, usize)> = None;
             let total_layers = page.layers.len();
+            let mut counts: Vec<(String, usize)> = Vec::with_capacity(total_layers);
+            for l in &page.layers {
+                let n = page.strokes.iter().filter(|s| s.layer_id == l.id).count()
+                    + page.text_blocks.iter().filter(|t| t.layer_id == l.id).count()
+                    + page.code_blocks.iter().filter(|c| c.layer_id == l.id).count()
+                    + page.images.iter().filter(|im| im.layer_id == l.id).count()
+                    + page.stickers.iter().filter(|st| st.layer_id == l.id).count()
+                    + page.tape_strips.iter().filter(|tp| tp.layer_id == l.id).count();
+                counts.push((l.id.clone(), n));
+            }
 
             for (i, layer) in page.layers.iter_mut().enumerate() {
                 let is_active = page.active_layer_id == layer.id;
+                let item_count = counts.get(i).map_or(0, |(_, n)| *n);
                 egui::Frame::new()
                     .fill(if is_active {
                         ACCENT.linear_multiply(0.18)
@@ -305,7 +604,7 @@ pub fn show_layers_window(ctx: &egui::Context, page: &mut Page, is_open: &mut bo
                                 mutated = true;
                             }
                             if ui
-                                .add(egui::TextEdit::singleline(&mut layer.name).desired_width(120.0))
+                                .add(egui::TextEdit::singleline(&mut layer.name).desired_width(115.0))
                                 .changed()
                             {
                                 mutated = true;
@@ -316,20 +615,49 @@ pub fn show_layers_window(ctx: &egui::Context, page: &mut Page, is_open: &mut bo
                             if ui.checkbox(&mut layer.locked, "Lock").changed() {
                                 mutated = true;
                             }
+                            if ui
+                                .add_enabled(i > 0, egui::Button::new("↑").small())
+                                .on_hover_text("Move layer down (behind)")
+                                .clicked()
+                            {
+                                swap_pair = Some((i, i - 1));
+                            }
+                            if ui
+                                .add_enabled(i + 1 < total_layers, egui::Button::new("↓").small())
+                                .on_hover_text("Move layer up (in front)")
+                                .clicked()
+                            {
+                                swap_pair = Some((i, i + 1));
+                            }
                             if total_layers > 1
                                 && ui.small_button(RichText::new("×").color(DANGER)).clicked()
                             {
                                 remove_idx = Some(i);
                             }
                         });
-                        if ui
-                            .add(egui::Slider::new(&mut layer.opacity, 0.1..=1.0).text("Opacity"))
-                            .changed()
-                        {
-                            mutated = true;
-                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(egui::Slider::new(&mut layer.opacity, 0.1..=1.0).text("Opacity"))
+                                .changed()
+                            {
+                                mutated = true;
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{item_count} item{}",
+                                    if item_count == 1 { "" } else { "s" }
+                                ))
+                                .size(10.5)
+                                .weak(),
+                            );
+                        });
                     });
                 ui.add_space(4.0);
+            }
+
+            if let Some((a, b)) = swap_pair {
+                page.layers.swap(a, b);
+                mutated = true;
             }
 
             if let Some(idx) = remove_idx {
@@ -706,4 +1034,23 @@ pub fn show_mcp_modal(
         state.is_open = false;
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_matches_supports_multi_token_queries() {
+        let entry = CommandEntry {
+            id: "export_pdf",
+            label: "Export Notebook as Vector PDF",
+            category: "Export",
+            shortcut: "",
+        };
+        assert!(command_matches(&entry, ""));
+        assert!(command_matches(&entry, "exp pdf"));
+        assert!(command_matches(&entry, "vector notebook"));
+        assert!(!command_matches(&entry, "exp svg"));
+    }
 }

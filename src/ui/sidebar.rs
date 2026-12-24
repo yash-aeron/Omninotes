@@ -1,12 +1,14 @@
-use eframe::egui::{self, CornerRadius, Margin, RichText, Vec2};
+use eframe::egui::{self, CornerRadius, Key, Margin, RichText, Vec2};
 
-use crate::model::Notebook;
+use crate::model::{page_match_snippet, Notebook};
 use crate::ui::theme::{to_color32, ACCENT, DANGER};
 
 #[derive(Default)]
 pub struct SidebarState {
     pub search_query: String,
     pub new_section_name: String,
+    pub renaming_section_id: Option<String>,
+    pub rename_buf: String,
 }
 
 pub enum SidebarAction {
@@ -14,6 +16,7 @@ pub enum SidebarAction {
     SelectNotebook(String),
     SelectSection(String),
     AddSection(String),
+    RenameSection(String, String),
     DeleteSection(String),
     SelectPage(String, usize),
 }
@@ -42,7 +45,7 @@ pub fn show_notebook_sidebar(
             ui.add_space(6.0);
             ui.add(
                 egui::TextEdit::singleline(&mut state.search_query)
-                    .hint_text("Filter pages...")
+                    .hint_text("Filter pages, tags, PDF text...")
                     .desired_width(f32::INFINITY),
             );
             ui.add_space(8.0);
@@ -70,38 +73,63 @@ pub fn show_notebook_sidebar(
                         ui.indent(&nb.id, |ui| {
                             for sec in &nb.sections {
                                 let is_active_sec = sec.id == nb.active_section_id;
+                                let is_renaming =
+                                    state.renaming_section_id.as_deref() == Some(sec.id.as_str());
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .selectable_label(
+                                    if is_renaming {
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut state.rename_buf)
+                                                .desired_width(110.0),
+                                        );
+                                        let enter = resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(Key::Enter));
+                                        let esc = ui.input(|i| i.key_pressed(Key::Escape));
+                                        if esc {
+                                            state.renaming_section_id = None;
+                                        } else if enter || ui.small_button("Save").clicked() {
+                                            let trimmed = state.rename_buf.trim().to_string();
+                                            if !trimmed.is_empty() {
+                                                action = SidebarAction::RenameSection(
+                                                    sec.id.clone(),
+                                                    trimmed,
+                                                );
+                                            }
+                                            state.renaming_section_id = None;
+                                        }
+                                    } else {
+                                        let resp = ui.selectable_label(
                                             is_active_sec,
                                             format!("{} ({})", sec.title, sec.pages.len()),
-                                        )
-                                        .clicked()
-                                    {
-                                        action = SidebarAction::SelectSection(sec.id.clone());
-                                    }
-                                    if nb.sections.len() > 1
-                                        && ui
-                                            .small_button(RichText::new("×").color(DANGER))
-                                            .on_hover_text("Delete Section")
+                                        );
+                                        if resp.double_clicked() {
+                                            state.renaming_section_id = Some(sec.id.clone());
+                                            state.rename_buf = sec.title.clone();
+                                        } else if resp.clicked() {
+                                            action = SidebarAction::SelectSection(sec.id.clone());
+                                        }
+                                        if ui
+                                            .small_button("✎")
+                                            .on_hover_text("Rename Section")
                                             .clicked()
-                                    {
-                                        action = SidebarAction::DeleteSection(sec.id.clone());
+                                        {
+                                            state.renaming_section_id = Some(sec.id.clone());
+                                            state.rename_buf = sec.title.clone();
+                                        }
+                                        if nb.sections.len() > 1
+                                            && ui
+                                                .small_button(RichText::new("×").color(DANGER))
+                                                .on_hover_text("Delete Section")
+                                                .clicked()
+                                        {
+                                            action = SidebarAction::DeleteSection(sec.id.clone());
+                                        }
                                     }
                                 });
 
                                 if is_active_sec || !q.is_empty() {
                                     ui.indent(&sec.id, |ui| {
                                         for (p_idx, p) in sec.pages.iter().enumerate() {
-                                            if !q.is_empty()
-                                                && !p.title.to_lowercase().contains(&q)
-                                                && !p
-                                                    .ai_transcription
-                                                    .as_deref()
-                                                    .unwrap_or("")
-                                                    .to_lowercase()
-                                                    .contains(&q)
-                                            {
+                                            if !q.is_empty() && page_match_snippet(p, &q).is_none() {
                                                 continue;
                                             }
                                             let active_p = is_active_sec && p_idx == sec.active_page_index;
@@ -122,19 +150,22 @@ pub fn show_notebook_sidebar(
 
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                ui.add(
+                                let resp = ui.add(
                                     egui::TextEdit::singleline(&mut state.new_section_name)
                                         .hint_text("New section...")
                                         .desired_width(115.0),
                                 );
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("+").color(egui::Color32::WHITE),
+                                let enter =
+                                    resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                if (enter
+                                    || ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("+").color(egui::Color32::WHITE),
+                                            )
+                                            .fill(ACCENT),
                                         )
-                                        .fill(ACCENT),
-                                    )
-                                    .clicked()
+                                        .clicked())
                                     && !state.new_section_name.trim().is_empty()
                                 {
                                     action = SidebarAction::AddSection(
