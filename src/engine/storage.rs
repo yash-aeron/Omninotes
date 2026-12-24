@@ -126,11 +126,18 @@ pub fn save_workspace_to(path: &Path, data: &WorkspaceData) -> Result<(), String
     atomic_write_bytes(path, &json)
 }
 
-pub fn load_workspace_from(path: &Path) -> WorkspaceData {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadStatus {
+    Primary,
+    RecoveredFromBackup,
+    FreshDefault,
+}
+
+pub fn load_workspace_from_with_status(path: &Path) -> (WorkspaceData, LoadStatus) {
     if let Ok(bytes) = fs::read(path) {
         if let Ok(mut data) = serde_json::from_slice::<WorkspaceData>(&bytes) {
             data.ensure_valid();
-            return data;
+            return (data, LoadStatus::Primary);
         }
     }
     // Fall back to .bak if primary file was missing or corrupted
@@ -138,14 +145,24 @@ pub fn load_workspace_from(path: &Path) -> WorkspaceData {
     if let Ok(bytes) = fs::read(&bak) {
         if let Ok(mut data) = serde_json::from_slice::<WorkspaceData>(&bytes) {
             data.ensure_valid();
-            return data;
+            return (data, LoadStatus::RecoveredFromBackup);
         }
     }
-    WorkspaceData::default_initial()
+    (WorkspaceData::default_initial(), LoadStatus::FreshDefault)
 }
 
+pub fn load_workspace_with_status() -> (WorkspaceData, LoadStatus) {
+    load_workspace_from_with_status(&workspace_file_path())
+}
+
+#[allow(dead_code)]
+pub fn load_workspace_from(path: &Path) -> WorkspaceData {
+    load_workspace_from_with_status(path).0
+}
+
+#[allow(dead_code)]
 pub fn load_workspace() -> WorkspaceData {
-    load_workspace_from(&workspace_file_path())
+    load_workspace_with_status().0
 }
 
 pub fn save_workspace(data: &WorkspaceData) -> Result<(), String> {
@@ -173,17 +190,22 @@ mod tests {
         ));
 
         save_workspace_to(&path, &ws).expect("first save");
+        let (_, status) = load_workspace_from_with_status(&path);
+        assert_eq!(status, LoadStatus::Primary);
+
         ws.notebooks[0].title = "Rust Engineering v2".into();
         save_workspace_to(&path, &ws).expect("second save creates .bak");
 
         // Corrupt primary file -> should recover from .bak automatically
         fs::write(&path, b"{corrupted json").unwrap();
-        let recovered = load_workspace_from(&path);
+        let (recovered, status) = load_workspace_from_with_status(&path);
+        assert_eq!(status, LoadStatus::RecoveredFromBackup);
         assert_eq!(recovered.notebooks[0].title, "Rust Engineering");
 
         // Corrupt both -> clean default workspace fallback
         fs::write(backup_path(&path), b"{also corrupted").unwrap();
-        let fallback = load_workspace_from(&path);
+        let (fallback, status) = load_workspace_from_with_status(&path);
+        assert_eq!(status, LoadStatus::FreshDefault);
         assert!(!fallback.notebooks.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
